@@ -1,0 +1,40 @@
+# ============ 环境变量（含 API Key，严禁提交） ============
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# ============ Python ============
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# ============ Node.js / Next.js ============
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# ============ 日志 / 本地生成 ============
+*.log
+logs/
+src/download/
+
+# ============ IDE / 系统 ============
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
