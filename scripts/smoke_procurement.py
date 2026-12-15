@@ -2,13 +2,14 @@
 
 审批在脚本里决定，不调用大模型。拒绝时不写 ERP；批准后只创建一笔订单。
 默认还会检查后端 /health 的 mcp、mongo、sandbox 都是 ok。
-只想打 mock-erp 时设置 SMOKE_REQUIRE_BACKEND=0。
+只想打 ERP（Spring Boot + MySQL）时设置 SMOKE_REQUIRE_BACKEND=0。
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,11 +47,12 @@ def search_part(base: str, keyword: str = "制动片") -> dict:
 
 
 def list_orders(base: str) -> list:
-    payload = _request("GET", f"{base}/api/orders/search")
-    data = payload.get("data") or []
-    if not isinstance(data, list):
+    payload = _request("GET", f"{base}/api/orders/page?current=1&size=200")
+    data = payload.get("data") or {}
+    records = data.get("records") if isinstance(data, dict) else None
+    if not isinstance(records, list):
         raise SmokeError(f"订单查询结果异常: {payload}")
-    return data
+    return records
 
 
 def decide_and_maybe_create(base: str, part: dict, decision: str, quantity: int = 2) -> dict | None:
@@ -61,7 +63,7 @@ def decide_and_maybe_create(base: str, part: dict, decision: str, quantity: int 
         return None
     price = part["purchasePrice"]
     order = {
-        "orderNumber": f"SMOKE-{part['id']}",
+        "orderNumber": f"SMOKE-{part['id']}-{int(time.time() * 1000)}",
         "totalAmount": round(price * quantity, 2),
         "status": 0,
         "remark": "scripted approval",
@@ -88,20 +90,20 @@ def assert_backend_health(url: str) -> dict:
     return payload
 
 
-def run(mock_url: str, health_url: str | None, require_backend: bool) -> dict:
-    health = _request("GET", f"{mock_url}/health")
+def run(erp_url: str, health_url: str | None, require_backend: bool) -> dict:
+    health = _request("GET", f"{erp_url}/health")
     if health.get("status") != "ok":
-        raise SmokeError(f"mock-erp 不健康: {health}")
-    part = search_part(mock_url)
-    before = len(list_orders(mock_url))
-    rejected = decide_and_maybe_create(mock_url, part, "reject")
-    if rejected is not None or len(list_orders(mock_url)) != before:
+        raise SmokeError(f"ERP 不健康: {health}")
+    part = search_part(erp_url)
+    before = len(list_orders(erp_url))
+    rejected = decide_and_maybe_create(erp_url, part, "reject")
+    if rejected is not None or len(list_orders(erp_url)) != before:
         raise SmokeError("拒绝审批后仍然写入了订单")
-    created = decide_and_maybe_create(mock_url, part, "approve")
-    orders = list_orders(mock_url)
+    created = decide_and_maybe_create(erp_url, part, "approve")
+    orders = list_orders(erp_url)
     if created is None or len(orders) != before + 1:
         raise SmokeError(f"批准后订单数应为 {before + 1}，实际 {len(orders)}")
-    fetched = _request("GET", f"{mock_url}/api/orders/get/{created['id']}")
+    fetched = _request("GET", f"{erp_url}/api/orders/get/{created['id']}")
     if (fetched.get("data") or {}).get("id") != created["id"]:
         raise SmokeError(f"按 id 回读订单失败: {fetched}")
     backend = None
@@ -113,11 +115,11 @@ def run(mock_url: str, health_url: str | None, require_backend: bool) -> dict:
 
 
 def main() -> int:
-    mock_url = os.getenv("MOCK_ERP_URL", "http://127.0.0.1:8081").rstrip("/")
+    erp_url = os.getenv("ERP_BASE_URL", "http://127.0.0.1:8081").rstrip("/")
     health_url = os.getenv("BACKEND_HEALTH_URL", "http://127.0.0.1:8000/health")
     require_backend = os.getenv("SMOKE_REQUIRE_BACKEND", "1") != "0"
     try:
-        result = run(mock_url, health_url, require_backend)
+        result = run(erp_url, health_url, require_backend)
     except SmokeError as exc:
         print(f"SMOKE FAIL: {exc}", file=sys.stderr)
         return 1

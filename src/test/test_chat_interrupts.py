@@ -45,6 +45,30 @@ class ChatInterruptTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(events[-1][1]['interrupted'])
         self.assertFalse(any(k=='interrupt' for k,v in events))
 
+    async def test_stream_exception_reports_error_and_not_success(self):
+        async def stream(**kwargs):
+            raise RuntimeError("sandbox_unavailable")
+            if False:
+                yield ()
+
+        session = SimpleNamespace(agent=SimpleNamespace(astream=stream), run_lock=asyncio.Lock())
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(chat.agent_loader, "get_session", AsyncMock(return_value=session)))
+            stack.enter_context(patch.object(chat.agent_loader, "get_display_messages", AsyncMock(return_value=[])))
+            for name in ["save_display_messages", "save_harness_trace", "save_conversation"]:
+                stack.enter_context(patch.object(chat.agent_loader, name, AsyncMock()))
+            stack.enter_context(patch.object(sandbox_manager, "acquire_lease", return_value=False))
+            chunks = [x async for x in chat.stream_chat_response.__wrapped__(
+                "画一张图", "error-thread", "error-user"
+            )]
+        events = [(c.split("\n")[0][7:], json.loads(c.split("\n")[1][6:])) for c in chunks]
+        error = next(payload for name, payload in events if name == "error")
+        self.assertIn("沙箱不可用", error["message"])
+        self.assertEqual(events[-1][0], "done")
+        self.assertFalse(events[-1][1]["success"])
+        self.assertFalse(events[-1][1]["interrupted"])
+        self.assertFalse(session.run_lock.locked())
+
     async def _resume(self, resume_data, approval_id="current"):
         called = False
 

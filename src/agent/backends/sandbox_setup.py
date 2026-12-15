@@ -12,6 +12,7 @@ Harness 核心思想：
 沙箱由 SandboxManager 统一管理，不直接暴露给 Agent。
 """
 import json
+import os
 import docker
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -20,7 +21,7 @@ from typing import Optional
 from .custom_opensandbox import CustomOpenSandbox
 from .sandbox_status import note_basic_fallback, note_secure
 from ..log_utils import sandbox_logger
-from ..config import SANDBOX_WORK_DIR, SANDBOX_IMAGE
+from ..config import SANDBOX_WORK_DIR, SANDBOX_IMAGE, env_flag
 
 # 项目根目录（用于定位本地文件同步到沙箱）
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
@@ -40,18 +41,31 @@ class SandboxConfig:
     work_dir: str = SANDBOX_WORK_DIR
 
     # --- 安全防护 ---
-    read_only: bool = True
+    # 默认只读根文件系统（7 层防护第 1 层）。项目 bootstrap 把 tar 包写到
+    # /workspace 命名卷（不是根文件系统或 tmpfs），因此 --read-only 与
+    # 项目上传、Skills 同步可以同时成立；可通过 SANDBOX_READ_ONLY 覆盖。
+    read_only: bool = field(default_factory=lambda: env_flag("SANDBOX_READ_ONLY", True))
     memory_limit: str = "512m"
     cpu_limit: float = 1.0
     network_mode: str = "bridge"          # "none" = 完全隔离, "bridge" = 受限
     tmpfs_size: str = "128m"
     drop_all_caps: bool = True
-    use_seccomp: bool = True
+    # 默认启用自定义 seccomp 白名单（7 层防护中的一层）。内置 profile 已包含
+    # Python/文件写入/项目 bootstrap 所需 syscall；clone3 返回 ENOSYS 让 glibc
+    # 回退到受过滤的 clone。可通过 SANDBOX_USE_SECCOMP 覆盖。
+    use_seccomp: bool = field(default_factory=lambda: env_flag("SANDBOX_USE_SECCOMP", True))
     seccomp_path: str = ""                # 空则使用内置 seccomp.json
 
     # --- 多语言运行时 ---
     # 指定需要安装的运行时列表: ["python", "go", "node"]
     runtimes: list[str] = field(default_factory=lambda: ["python"])
+
+    # 安全沙箱创建失败时是否允许退回“无隔离参数”的基础容器。
+    # 默认关闭（fail-closed）：宁可让执行后端不可用，也不静默运行一个
+    # 没有只读根文件系统 / cap-drop / seccomp 的容器。仅本地调试可显式打开。
+    allow_basic_fallback: bool = field(
+        default_factory=lambda: env_flag("SANDBOX_ALLOW_BASIC_FALLBACK", False)
+    )
 
     # --- 环境变量注入 ---
     env_vars: dict[str, str] = field(default_factory=dict)
@@ -62,6 +76,10 @@ class SandboxConfig:
 # ============================================================
 
 _BUILTIN_SECCOMP = str(Path(__file__).parent / "seccomp.json")
+
+# 改 seccomp / cap / read-only 配置时递增；沙箱缓存里版本不一致的旧容器
+# 会被丢弃重建，避免重启后继续使用旧安全配置的容器。
+SANDBOX_SECURITY_PROFILE = "seccomp-20261204-ioctl"
 
 
 def seccomp_security_opt(profile_text: str) -> str:
@@ -111,17 +129,28 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
         pass
 
     # 构建安全参数
+    # 关键：/workspace 和 /skills 不能用 --tmpfs。
+    # Docker 的 archive API（put_archive / docker cp，也就是 sandbox.write_file /
+    # upload_files 的实现）对 tmpfs 挂载点是**静默失败**的：返回 200 但文件不存在，
+    # 于是图表脚本写不进去、download_sandbox_file 也读不到。
+    # 因此这两个目录改成 per-container 的命名卷（真实文件系统，archive API 可用，
+    # 且容器重建后文件仍在；容器删除时由 SandboxManager 负责清理）。
+    _ws_volume = f"erp-ws-{config.name}"[:63]
+    _skills_volume = f"erp-skills-{config.name}"[:63]
+    # /tmp 仍是 tmpfs（不需要 archive 写入，也不该持久化）。
+    _tmpfs_exec = env_flag("SANDBOX_ALLOW_TMPFS_EXEC", False)
+    _tmp_workspace_exec = ""  # 保留：仅 /tmp 使用 tmpfs
     host_config_kwargs = {
         "read_only": config.read_only,
         "mem_limit": config.memory_limit,
         "nano_cpus": int(config.cpu_limit * 1e9),
         "pids_limit": 256,
         "tmpfs": {
-            "/tmp": f"rw,noexec,nosuid,size={config.tmpfs_size}",
-            "/workspace": f"rw,noexec,nosuid,size=256m",
-            # ``--read-only`` 会让根目录下的 /skills 不可写；Skills 同步、
-            # 用户 Skills 恢复都必须在独立的可写挂载点完成。
-            "/skills": "rw,nosuid,nodev,size=128m",
+            "/tmp": f"rw,nosuid,size={config.tmpfs_size}",
+        },
+        "volumes": {
+            _ws_volume: {"bind": "/workspace", "mode": "rw"},
+            _skills_volume: {"bind": "/skills", "mode": "rw"},
         },
     }
 
@@ -131,11 +160,11 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
     else:
         host_config_kwargs["network_mode"] = config.network_mode
 
-    # Capability 安全
+    # Capability 安全：严格移除全部 capability，不额外加回。
+    # 沙箱以 root 运行，但只写命名卷 /workspace、/skills 和 tmpfs /tmp，
+    # 不需要 CHOWN/SETUID 等能力；保留它们会削弱“cap-drop ALL”的隔离声明。
     if config.drop_all_caps:
         host_config_kwargs["cap_drop"] = ["ALL"]
-        # 仅添加运行必需的最小 Capability
-        host_config_kwargs["cap_add"] = ["CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"]
 
     # Docker CLI 会先读 profile 再把 JSON 放进 SecurityOpt。
     # 只传文件路径时，daemon 会把 "/path" 当 JSON 解析并拒绝启动，然后落到基础沙箱。
@@ -153,6 +182,12 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
         "PIP_TARGET": "/workspace/python-packages",
         "PYTHONPATH": "/workspace/python-packages",
     }
+    # 国内环境直连 PyPI 经常超时，导致 matplotlib/pandas/numpy 装不上；
+    # 可用 SANDBOX_PIP_INDEX_URL 指定镜像源（例如清华源）。
+    _pip_index = os.getenv("SANDBOX_PIP_INDEX_URL", "").strip()
+    if _pip_index:
+        environment["PIP_INDEX_URL"] = _pip_index
+        environment["PIP_TRUSTED_HOST"] = os.getenv("SANDBOX_PIP_TRUSTED_HOST", "").strip() or ""
     environment.update(config.env_vars)
 
     try:
@@ -181,11 +216,19 @@ def create_secure_sandbox(config: SandboxConfig | None = None) -> CustomOpenSand
             note_basic_fallback("seccomp profile missing; container started without it")
 
     except Exception as e:
-        # 安全创建失败时，回退到基础模式，并让 /health 显式标成已降级。
+        # 安全创建失败时，默认 fail-closed：不降级到无隔离容器。
+        # 只有显式打开 SANDBOX_ALLOW_BASIC_FALLBACK 才允许基础容器，
+        # 并让 /health 明确标成 degraded。
         sandbox_logger.warning(
-            f"Secure sandbox creation failed ({e}), falling back to basic mode"
+            f"Secure sandbox creation failed ({e})"
         )
-        note_basic_fallback(f"seccomp sandbox failed, using basic container: {e}")
+        note_basic_fallback(f"secure sandbox failed: {e}")
+        if not config.allow_basic_fallback:
+            raise RuntimeError(
+                "安全沙箱创建失败，已拒绝降级到无隔离容器。"
+                "请检查 Docker/seccomp 配置；仅本地调试可设置 "
+                "SANDBOX_ALLOW_BASIC_FALLBACK=1。"
+            ) from e
         try:
             existing = client.containers.get(config.name)
             existing.stop(timeout=3)

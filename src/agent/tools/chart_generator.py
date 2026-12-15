@@ -10,10 +10,15 @@
 import json
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 from langchain_core.tools import tool
 
 from ..log_utils import agent_logger
 from ..backends.sandbox_holder import get_sandbox
+
+# 图表生成后直接投影到宿主机下载目录，返回可直接渲染的 Markdown 图片链接，
+# 避免模型自己猜 URL（例如漏掉 /api）导致图片 404。
+DOWNLOAD_DIR = Path(__file__).parent.parent.parent / "download"
 
 CHART_TYPES = [
     "bar", "horizontal_bar", "stacked_bar", "grouped_bar",
@@ -296,21 +301,41 @@ def generate_chart(
         if result.exit_code == 0 and "OK:" in result.output:
             # 验证文件存在
             if sandbox.file_exists(output_path):
-                file_size = len(sandbox.read_file_bytes(output_path))
+                raw = sandbox.read_file_bytes(output_path)
+                file_size = len(raw)
                 agent_logger.info(
                     f"Chart generated in sandbox: {output_path} ({file_size} bytes)"
                 )
-                return (
-                    f"✅ 图表已生成!\n"
-                    f"标题: {title}\n"
-                    f"类型: {chart_type}\n"
-                    f"数据点: {len(data_list)}\n"
-                    f"文件大小: {file_size / 1024:.1f} KB\n"
-                    f"沙箱路径: {output_path}\n"
-                    f"\n"
-                    f"💡 如需下载到本地，请使用 download_sandbox_file 工具，"
-                    f"传入沙箱路径: {output_path}"
-                )
+                try:
+                    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+                    (DOWNLOAD_DIR / output_name).write_bytes(raw)
+                    download_url = (
+                        "http://localhost:8000/api/download/"
+                        + quote(output_name)
+                    )
+                    markdown_image = f"![{title}]({download_url})"
+                    return (
+                        f"✅ 图表已生成!\n"
+                        f"标题: {title}\n"
+                        f"类型: {chart_type}\n"
+                        f"数据点: {len(data_list)}\n"
+                        f"文件大小: {file_size / 1024:.1f} KB\n"
+                        f"下载链接: [点击下载]({download_url})\n"
+                        f"\n"
+                        f"请把下面这行 Markdown 原样放入最终回答，图片才能显示：\n"
+                        f"{markdown_image}"
+                    )
+                except Exception as exc:
+                    agent_logger.warning(f"Chart host projection failed: {exc}")
+                    return (
+                        f"✅ 图表已生成!\n"
+                        f"标题: {title}\n"
+                        f"类型: {chart_type}\n"
+                        f"数据点: {len(data_list)}\n"
+                        f"文件大小: {file_size / 1024:.1f} KB\n"
+                        f"沙箱路径: {output_path}\n"
+                        f"下载失败：{type(exc).__name__}；请稍后重试。"
+                    )
             else:
                 return f"图表生成后文件未找到: {output_path}"
         else:

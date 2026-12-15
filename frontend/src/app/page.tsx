@@ -91,6 +91,7 @@ export default function Home() {
         pendingQueue={chat.pendingQueue}
         phase={chat.phase}
         phaseLabel={chat.phaseLabel}
+        error={chat.error}
         onSend={chat.sendMessage}
         onSupplement={handleSupplement}
         onResume={handleResume}

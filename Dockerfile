@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir -r requirements.lock
 
 COPY . .
 
-EXPOSE 8000 9000 8081
+EXPOSE 8000 9000
 
 # 具体进程由 docker-compose 的 command 覆盖。
 CMD ["python", "-m", "src.api_view.web_main"]

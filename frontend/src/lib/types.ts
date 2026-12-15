@@ -37,6 +37,12 @@ export interface SSEDoneEvent {
   type: "done";
   thread_id: string;
   interrupted: boolean;
+  success?: boolean;
+}
+
+export interface SSEErrorEvent {
+  type: "error";
+  message: string;
 }
 
 export interface SSEThinkingEvent {
@@ -69,6 +75,7 @@ export type SSEEvent =
   | SSEToolEndEvent
   | SSEInterruptEvent
   | SSEDoneEvent
+  | SSEErrorEvent
   | SSEThinkingEvent
   | SSETodoUpdateEvent
   | SSEPhaseEvent;

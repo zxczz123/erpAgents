@@ -54,30 +54,16 @@ class SandboxCircuitBreakerMiddleware(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        """拦截沙箱工具调用，实现熔断逻辑"""
+        """异步链路：拦截沙箱工具调用，实现熔断逻辑"""
         tool_name = request.tool_call.get("name", "")
 
         # 非沙箱工具直接通过
         if not self._is_sandbox_tool(tool_name):
             return await handler(request)
 
-        # 熔断器状态判断
-        if self._state == "OPEN":
-            # 检查是否到达恢复时间
-            if time.time() - self._last_failure_time >= self._recovery_timeout:
-                self._state = "HALF_OPEN"
-                middleware_logger.info("Circuit breaker → HALF_OPEN (attempting recovery)")
-            else:
-                # 直接返回降级响应
-                middleware_logger.warning(
-                    f"Circuit breaker OPEN: skipping sandbox tool '{tool_name}'"
-                )
-                return ToolMessage(
-                    content=f"[沙箱暂时不可用] 工具 '{tool_name}' 被熔断器拦截。"
-                            f"沙箱服务正在恢复中，请稍后重试或使用其他工具完成任务。",
-                    tool_call_id=request.tool_call.get("id", ""),
-                    status="error",
-                )
+        blocked = self._blocked_response(request, tool_name)
+        if blocked is not None:
+            return blocked
 
         # CLOSED 或 HALF_OPEN：执行工具
         try:
@@ -88,12 +74,55 @@ class SandboxCircuitBreakerMiddleware(AgentMiddleware):
         except Exception as e:
             self._on_failure(tool_name, e)
             # 返回错误消息而非抛出异常（让 Agent 知道失败了但可以继续）
-            return ToolMessage(
-                content=f"[沙箱调用失败] {tool_name}: {str(e)[:200]}。"
-                        f"连续失败 {self._failure_count} 次。",
-                tool_call_id=request.tool_call.get("id", ""),
-                status="error",
-            )
+            return self._failure_response(request, tool_name, e)
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        """同步链路（invoke/stream）与异步链路使用同一套熔断状态。"""
+        tool_name = request.tool_call.get("name", "")
+        if not self._is_sandbox_tool(tool_name):
+            return handler(request)
+
+        blocked = self._blocked_response(request, tool_name)
+        if blocked is not None:
+            return blocked
+
+        try:
+            result = handler(request)
+            self._on_success()
+            return result
+        except Exception as e:
+            self._on_failure(tool_name, e)
+            return self._failure_response(request, tool_name, e)
+
+    def _blocked_response(self, request: ToolCallRequest, tool_name: str) -> ToolMessage | None:
+        """OPEN 状态且未到半开时间时返回降级响应。"""
+        if self._state != "OPEN":
+            return None
+        if time.time() - self._last_failure_time >= self._recovery_timeout:
+            self._state = "HALF_OPEN"
+            middleware_logger.info("Circuit breaker → HALF_OPEN (attempting recovery)")
+            return None
+        middleware_logger.warning(
+            f"Circuit breaker OPEN: skipping sandbox tool '{tool_name}'"
+        )
+        return ToolMessage(
+            content=f"[沙箱暂时不可用] 工具 '{tool_name}' 被熔断器拦截。"
+                    f"沙箱服务正在恢复中，请稍后重试或使用其他工具完成任务。",
+            tool_call_id=request.tool_call.get("id", ""),
+            status="error",
+        )
+
+    def _failure_response(self, request: ToolCallRequest, tool_name: str, error: Exception) -> ToolMessage:
+        return ToolMessage(
+            content=f"[沙箱调用失败] {tool_name}: {str(error)[:200]}。"
+                    f"连续失败 {self._failure_count} 次。",
+            tool_call_id=request.tool_call.get("id", ""),
+            status="error",
+        )
 
     def _on_success(self):
         """工具调用成功"""

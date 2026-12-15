@@ -311,11 +311,13 @@ def write_authorization(approval_id: str, tool_name: str) -> str | None:
     try:
         record = get_approval_store().get(approval_id)
     except Exception as exc:
+        # 读不到审批记录就不能证明已批准。Mongo 连接中断、超时或其它存储
+        # 异常都按 fail-closed 处理，绝不放行 ERP 写入。
         from ..mcp_server.persistence import ApprovalPersistenceUnavailable
 
         if isinstance(exc, ApprovalPersistenceUnavailable):
             return str(exc)
-        raise
+        return f"审批存储不可用，已拒绝写入 ERP（{type(exc).__name__}）"
     if not record or record.get("decision") not in {"approve", "edit"}:
         return "没有对应的已批准审批记录，已拒绝写入 ERP"
     if record.get("tool_name") != tool_name:

@@ -189,12 +189,20 @@ class AgentLoader:
         return self._store
 
     def create_config(self, thread_id: str, user_id: str = "default_user") -> dict:
-        """创建 LangGraph 运行配置"""
+        """创建 LangGraph 运行配置。
+
+        recursion_limit 必须显式调高：16 个中间件 + 框架 hook 会让一轮
+        正常对话消耗超过 LangGraph 默认的 25 个 superstep，否则会在模型
+        已经回答后抛 GraphRecursionError，前端只看到 done / 已完成。
+        """
+        from ..agent.config import AGENT_RECURSION_LIMIT
+
         return {
             "configurable": {
                 "thread_id": thread_id,
                 "user_id": user_id,
-            }
+            },
+            "recursion_limit": AGENT_RECURSION_LIMIT,
         }
 
     def generate_thread_id(self) -> str:

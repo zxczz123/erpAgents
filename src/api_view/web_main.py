@@ -104,10 +104,15 @@ DOWNLOAD_DIR.mkdir(exist_ok=True)
 
 @app.get("/api/download/{filename}")
 async def download_file(filename: str):
-    """提供生成文件（图表PNG等）的HTTP下载"""
-    file_path = DOWNLOAD_DIR / filename
-    if not file_path.exists() or not file_path.is_file():
-        from fastapi import HTTPException
+    """提供生成文件（图表PNG等）的HTTP下载。"""
+    from fastapi import HTTPException
+
+    # 只允许下载 DOWNLOAD_DIR 下的单层文件名，阻止 ../ 或 ..\ 路径穿越。
+    if Path(filename).name != filename:
+        raise HTTPException(status_code=404, detail="非法文件名")
+    root = DOWNLOAD_DIR.resolve()
+    file_path = (root / filename).resolve()
+    if not file_path.is_relative_to(root) or not file_path.is_file():
         raise HTTPException(status_code=404, detail=f"文件不存在: {filename}")
     return FileResponse(
         path=str(file_path),

@@ -13,6 +13,35 @@ class SandboxFallbackTests(unittest.TestCase):
     def tearDown(self):
         reset_for_tests()
 
+    def test_basic_unhardened_fallback_is_opt_in_only(self):
+        from src.agent.backends.sandbox_setup import SandboxConfig
+
+        os.environ.pop("SANDBOX_ALLOW_BASIC_FALLBACK", None)
+        self.assertFalse(SandboxConfig().allow_basic_fallback)
+        with patch.dict(os.environ, {"SANDBOX_ALLOW_BASIC_FALLBACK": "1"}):
+            self.assertTrue(SandboxConfig().allow_basic_fallback)
+
+    def test_secure_creation_failure_refuses_unhardened_container(self):
+        import docker
+        from types import SimpleNamespace
+        from src.agent.backends import sandbox_setup
+
+        class Containers:
+            def get(self, _name):
+                raise docker.errors.NotFound("missing")
+
+            def run(self, **_kwargs):
+                raise RuntimeError("seccomp profile rejected")
+
+        fake_client = SimpleNamespace(containers=Containers(), close=lambda: None)
+        with patch.dict(os.environ, {"SANDBOX_ALLOW_BASIC_FALLBACK": "0"}):
+            with patch.object(sandbox_setup.docker, "from_env", return_value=fake_client):
+                with self.assertRaises(RuntimeError) as caught:
+                    sandbox_setup.create_secure_sandbox(
+                        sandbox_setup.SandboxConfig(name="fail-closed-probe", use_seccomp=False)
+                    )
+        self.assertIn("拒绝降级", str(caught.exception))
+
     def test_disabled_fallback_errors_without_host_execution(self):
         reset_for_tests()
 

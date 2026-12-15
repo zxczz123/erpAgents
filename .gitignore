@@ -23,6 +23,9 @@ htmlcov/
 build/
 dist/
 
+# ============ Java / Maven ============
+target/
+
 # ============ Node.js / Next.js ============
 node_modules/
 .next/
@@ -35,6 +38,7 @@ src/download/
 
 # ============ 日志 ============
 *.log
+logs/
 
 # ============ IDE / 系统 ============
 .vscode/

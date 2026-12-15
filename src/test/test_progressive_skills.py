@@ -82,7 +82,12 @@ class ProgressiveSkillsTests(unittest.TestCase):
     def test_symlink_outside_root(self):
         outside = self.root / "outside.txt"
         outside.write_text("SECRET")
-        (self.directory / "escape.txt").symlink_to(outside)
+        try:
+            (self.directory / "escape.txt").symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            # Windows 默认不允许普通用户创建符号链接（WinError 1314）。
+            # 这是宿主机权限限制，不是路径校验逻辑失败。
+            self.skipTest(f"symlink unavailable on this host: {exc}")
         self.assertFalse(self.call("read_skill_resource", {"skill_id": self.id, "path": "escape.txt"})["success"])
 
     def test_nested_skill_boundary(self):

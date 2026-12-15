@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import base64
 import tempfile
+import time
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 from deepagents.backends import CompositeBackend
 from deepagents.backends.sandbox import (
@@ -14,7 +16,7 @@ from deepagents.backends.sandbox import (
     FileDownloadResponse,
     FileUploadResponse,
 )
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from src.agent.backends.sandbox_holder import (
     bind_sandbox,
@@ -30,6 +32,7 @@ from src.agent.middlewares.user_skills_restore import UserSkillsRestoreMiddlewar
 from src.api_view.mongodb_store import MongoDBStore
 from src.agent.harness import (
     HarnessPhaseMiddleware,
+    HarnessPhaseState,
     load_harness_config,
     should_use_grader,
 )
@@ -154,6 +157,94 @@ class SandboxProxyTests(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertEqual(first.files["/workspace/a.txt"], b"hello")
+
+
+class WarmClaimTests(unittest.TestCase):
+    """预热池认领不得被 MongoDB 写入阻塞（简历口径：认领 <100ms）。"""
+
+    def test_claim_returns_before_cache_persist_finishes(self):
+        from src.agent.backends.sandbox_manager import (
+            SandboxEntry,
+            SandboxManager,
+            SandboxState,
+        )
+
+        class ClaimSandbox:
+            container_name = "fake-claim"
+            container_id = "fake-claim-id"
+
+            def ping(self):
+                return True
+
+            def destroy_container(self):
+                pass
+
+        manager = SandboxManager()
+        manager._warm_pool_size = 0
+        entry = SandboxEntry(sandbox=ClaimSandbox(), state=SandboxState.WARM)
+        with manager._lock:
+            manager._entries = {entry.container_name: entry}
+            manager._user_map = {}
+        try:
+            def slow_persist(_entry):
+                time.sleep(0.4)
+
+            with patch.object(manager, "_persist_to_mongodb", side_effect=slow_persist):
+                started = time.perf_counter()
+                claimed = manager._claim_from_warm_pool("claim-fast")
+                elapsed = time.perf_counter() - started
+
+            self.assertIs(claimed, entry.sandbox)
+            self.assertEqual(entry.state, SandboxState.CLAIMED)
+            self.assertLess(
+                elapsed,
+                0.1,
+                f"warm claim blocked on MongoDB persistence: {elapsed:.3f}s",
+            )
+        finally:
+            with manager._lock:
+                manager._entries.clear()
+                manager._user_map.clear()
+
+
+class CircuitBreakerTests(unittest.TestCase):
+    """同步 invoke 路径也必须经过三态熔断器（不能只实现异步钩子）。"""
+
+    def test_sync_path_opens_after_three_failures_and_half_opens(self):
+        from types import SimpleNamespace
+
+        from langchain_core.messages import ToolMessage
+        from src.agent.middlewares.sandbox_breaker import SandboxCircuitBreakerMiddleware
+
+        breaker = SandboxCircuitBreakerMiddleware(failure_threshold=3, recovery_timeout=60)
+        request = SimpleNamespace(tool_call={"name": "execute", "id": "call-1"})
+
+        def failing(_request):
+            raise RuntimeError("sandbox down")
+
+        for _ in range(3):
+            result = breaker.wrap_tool_call(request, failing)
+            self.assertEqual(result.status, "error")
+        self.assertEqual(breaker._state, "OPEN")
+
+        called = []
+
+        def should_not_run(_request):
+            called.append(True)
+            raise AssertionError("OPEN breaker must not call handler")
+
+        blocked = breaker.wrap_tool_call(request, should_not_run)
+        self.assertEqual(blocked.status, "error")
+        self.assertIn("熔断", blocked.content)
+        self.assertEqual(called, [])
+
+        breaker._last_failure_time = time.time() - 61
+        recovered = breaker.wrap_tool_call(
+            request, lambda _request: ToolMessage(content="ok", tool_call_id="call-1")
+        )
+        self.assertEqual(recovered.content, "ok")
+        self.assertEqual(breaker._state, "CLOSED")
+        self.assertEqual(breaker._failure_count, 0)
 
 
 class HealthRecoveryTests(unittest.TestCase):
@@ -305,6 +396,59 @@ class HarnessReviewSelectionTests(unittest.TestCase):
         )
         self.assertEqual(update["rubric"], "")
         self.assertEqual(update["_harness_rubric_source"], "")
+
+    def test_phase_order_is_declared_and_backward_transitions_are_blocked(self):
+        self.assertEqual(
+            self.middleware._phase_order,
+            ["planning", "executing", "reviewing", "result"],
+        )
+        self.assertEqual(self.middleware._advance({"phase": "planning"}, "executing"), "executing")
+        self.assertEqual(self.middleware._advance({"phase": "executing"}, "reviewing"), "reviewing")
+        # Review 打回重做是唯一允许的回退。
+        self.assertEqual(self.middleware._advance({"phase": "reviewing"}, "executing"), "executing")
+        # 终态不能回到执行/规划。
+        self.assertEqual(self.middleware._advance({"phase": "result"}, "executing"), "result")
+        self.assertEqual(self.middleware._advance({"phase": "result"}, "planning"), "result")
+
+    def test_state_schema_declares_structured_plan_and_review_fields(self):
+        annotations = HarnessPhaseState.__annotations__
+        self.assertIn("phase", annotations)
+        self.assertIn("plan", annotations)
+        self.assertIn("review_result", annotations)
+        self.assertIn("PhaseValue", str(annotations["phase"]))
+
+    def test_final_answer_with_rubric_enters_reviewing_phase(self):
+        update = self.middleware.after_model(
+            {
+                "messages": [AIMessage(content="分析完成")],
+                "rubric": "必须核对数据",
+                "phase": "executing",
+            },
+            None,
+        )
+        self.assertEqual(update["phase"], "reviewing")
+
+    def test_final_answer_without_rubric_skips_reviewing_phase(self):
+        update = self.middleware.after_model(
+            {
+                "messages": [AIMessage(content="你好")],
+                "phase": "planning",
+            },
+            None,
+        )
+        self.assertIsNone(update)
+
+    def test_todos_are_materialized_as_structured_plan(self):
+        from src.agent.harness import _build_plan_from_todos
+
+        plan = _build_plan_from_todos([
+            {"content": "查询库存", "status": "completed"},
+            {"content": "生成补货建议", "status": "in_progress"},
+        ])
+        self.assertEqual([s["id"] for s in plan["steps"]], ["step-0", "step-1"])
+        self.assertEqual(plan["steps"][1]["status"], "in_progress")
+        self.assertEqual(plan["current_step"], "step-1")
+        self.assertIn("created_at", plan)
 
     def test_explicit_rubric_is_not_overridden(self):
         explicit = "必须由调用方提供的评审标准"

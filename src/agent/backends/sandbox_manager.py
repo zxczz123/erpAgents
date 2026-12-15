@@ -20,6 +20,7 @@
 - 健康检查 + 自动重建故障容器
 - 超时回收闲置沙箱（默认 30 分钟）
 """
+import os
 import time
 import threading
 import uuid
@@ -27,10 +28,66 @@ from typing import Dict, Optional
 from datetime import datetime, timedelta
 
 from .custom_opensandbox import CustomOpenSandbox
-from .sandbox_setup import SandboxConfig, create_secure_sandbox
+from .sandbox_setup import (
+    SANDBOX_SECURITY_PROFILE,
+    SandboxConfig,
+    create_secure_sandbox,
+)
 from ..config import SANDBOX_IDLE_TIMEOUT_MINUTES, SANDBOX_WARM_POOL_SIZE
 from ..log_utils import sandbox_logger
 from ..observability import measured
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    """读取整数环境变量，非法值回退默认值。"""
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+# 预热池命中时，MongoDB 缓存查询只是“尽力恢复旧容器”。限制在 30ms 内，
+# 保证认领路径不被不可用的 MongoDB 拖到数秒；没有预热容器时才允许多等一会儿。
+WARM_CLAIM_RESTORE_TIMEOUT_MS = _env_int("SANDBOX_WARM_CLAIM_MONGO_TIMEOUT_MS", 30, 10)
+RESTORE_TIMEOUT_MS = _env_int("SANDBOX_RESTORE_MONGO_TIMEOUT_MS", 1500, 100)
+PERSIST_TIMEOUT_MS = _env_int("SANDBOX_PERSIST_MONGO_TIMEOUT_MS", 1500, 100)
+
+# MongoDB 客户端复用：每次认领都新建 MongoClient 会额外付出拓扑发现/连接
+# 建立的固定开销，足以把 <100ms 的认领预算吃掉。按超时档位缓存客户端，
+# 既能保持短超时（Mongo 不可用时快速失败），又避免热路径重复建连。
+_mongo_clients: dict[tuple[str, str, int], object] = {}
+_mongo_clients_lock = threading.Lock()
+
+
+def _mongo_client(timeout_ms: int):
+    from pymongo import MongoClient
+
+    uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+    key = (uri, os.getenv("MONGODB_DB_NAME", "erp_agent"), timeout_ms)
+    with _mongo_clients_lock:
+        client = _mongo_clients.get(key)
+        if client is None:
+            client = MongoClient(
+                uri,
+                serverSelectionTimeoutMS=timeout_ms,
+                connectTimeoutMS=timeout_ms,
+                socketTimeoutMS=timeout_ms,
+                maxPoolSize=4,
+            )
+            _mongo_clients[key] = client
+        return client
+
+
+def reset_mongo_clients() -> None:
+    """关闭并清空缓存客户端（测试与配置热更新使用）。"""
+    with _mongo_clients_lock:
+        clients = list(_mongo_clients.values())
+        _mongo_clients.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 # ============================================================
@@ -57,10 +114,12 @@ class SandboxEntry:
         sandbox: CustomOpenSandbox,
         user_id: str = "",
         state: str = SandboxState.WARM,
+        security_profile: str = SANDBOX_SECURITY_PROFILE,
     ):
         self.sandbox = sandbox
         self.user_id = user_id
         self.state = state
+        self.security_profile = security_profile
         self.created_at = datetime.now()
         self.claimed_at: Optional[datetime] = None
         self.last_active_at = datetime.now()
@@ -93,6 +152,7 @@ class SandboxEntry:
             "claimed_at": self.claimed_at.isoformat() if self.claimed_at else None,
             "last_active_at": self.last_active_at.isoformat(),
             "active_runs": self.active_runs,
+            "security_profile": self.security_profile,
         }
 
 
@@ -145,6 +205,13 @@ class SandboxManager:
         )
         self._idle_timeout = timedelta(minutes=effective_idle_timeout)
         self._lock = threading.Lock()
+        # 缓存查询失败后的退避时间。MongoDB 不可用时不要每个请求都去等超时，
+        # 否则热路径会被反复拖慢；30 秒后重试。
+        self._cache_retry_at = 0.0
+        self._cache_retry_seconds = _env_int("SANDBOX_CACHE_RETRY_SECONDS", 30, 1)
+        # 进程重启后，上一个进程留下的 warm 容器不在新进程的 _entries 中；
+        # 只回收一次，避免每次补池都重复扫描 Docker。
+        self._orphans_reaped = False
 
         sandbox_logger.info(
             f"SandboxManager initialized (warm_pool={self._warm_pool_size}, "
@@ -154,6 +221,71 @@ class SandboxManager:
     # ============================================================
     # 预热池管理
     # ============================================================
+
+    def _reap_orphan_warm_containers(self) -> None:
+        """回收上一个进程遗留的 warm 容器，避免重启后容器/卷越积越多。
+
+        只处理名称前缀为 ``erp-sandbox-warm-`` 的容器，并保护：
+        - 当前进程已登记的容器；
+        - MongoDB ``sandbox_cache`` 中仍绑定用户的容器。
+
+        MongoDB 不可用时直接跳过（fail-safe），不会误删正在恢复的用户沙箱。
+        """
+        if self._orphans_reaped:
+            return
+        self._orphans_reaped = True
+        client = None
+        docker_client = None
+        try:
+            client = _mongo_client(RESTORE_TIMEOUT_MS)
+            db_name = os.getenv("MONGODB_DB_NAME", "erp_agent")
+            protected = set(self._entries)
+            protected.update(self._user_map.values())
+            protected.update(
+                doc.get("container_name", "")
+                for doc in client[db_name].sandbox_cache.find(
+                    {}, {"container_name": 1}
+                )
+                if doc.get("container_name")
+            )
+
+            import docker
+
+            docker_client = docker.from_env(timeout=5)
+            removed = 0
+            for container in docker_client.containers.list():
+                name = container.name
+                if not name.startswith("erp-sandbox-warm-"):
+                    continue
+                if name in protected:
+                    continue
+                try:
+                    container.remove(force=True)
+                    for volume_name in (
+                        f"erp-ws-{name}"[:63],
+                        f"erp-skills-{name}"[:63],
+                    ):
+                        try:
+                            docker_client.volumes.get(volume_name).remove(force=True)
+                        except Exception:
+                            pass
+                    removed += 1
+                except Exception as exc:
+                    sandbox_logger.debug(
+                        f"Failed to reap orphan warm container {name}: {exc}"
+                    )
+            if removed:
+                sandbox_logger.info(
+                    f"Reaped {removed} orphan warm sandbox container(s)"
+                )
+        except Exception as exc:
+            sandbox_logger.debug(f"Warm orphan reap skipped: {exc}")
+        finally:
+            if docker_client is not None:
+                try:
+                    docker_client.close()
+                except Exception:
+                    pass
 
     def ensure_warm_pool(self):
         """确保预热池中有足够的空闲容器"""
@@ -169,6 +301,11 @@ class SandboxManager:
             self._warm_creating += needed
 
             sandbox_logger.info(f"Warm pool refill: need {needed} more containers")
+
+        # 只在确实要补池时回收旧进程遗留的 warm 容器；测试或 size=0 时
+        # 不触碰 Docker，避免单元测试误删正在运行的服务端预热容器。
+        if needed > 0:
+            self._reap_orphan_warm_containers()
 
         # 在锁外创建容器（避免长时间持有锁）
         for i in range(needed):
@@ -194,12 +331,14 @@ class SandboxManager:
         # /workspace/python-packages，预热阶段不做耗时网络安装。
         config = SandboxConfig(name=name, runtimes=[])
         sandbox = create_secure_sandbox(config)
+        entry = SandboxEntry(sandbox=sandbox, state=SandboxState.CREATING)
         sandbox.execute(
             "mkdir -p /workspace /workspace/data /workspace/analysis "
             "/workspace/output /skills"
         )
+        entry.state = SandboxState.WARM
 
-        return SandboxEntry(sandbox=sandbox, state=SandboxState.WARM)
+        return entry
 
     # ============================================================
     # 认领机制（用户请求沙箱）
@@ -232,7 +371,15 @@ class SandboxManager:
                     self._remove_entry(entry)
 
         # 2. 服务重启后优先恢复已有容器，避免先认领预热容器导致旧容器孤儿化。
-        restored = self._restore_from_mongodb(user_id)
+        #    有预热容器可认领时，缓存查询只给很短的预算：MongoDB 不可用不能
+        #    把“认领 <100ms”拖成数秒。没有预热容器时多等一会儿，避免无谓重建。
+        has_warm = self._has_warm_entry()
+        restore_budget = (
+            WARM_CLAIM_RESTORE_TIMEOUT_MS if has_warm else RESTORE_TIMEOUT_MS
+        )
+        restored = None
+        if time.monotonic() >= self._cache_retry_at:
+            restored = self._restore_from_mongodb(user_id, timeout_ms=restore_budget)
         if restored:
             return restored
 
@@ -245,9 +392,19 @@ class SandboxManager:
         sandbox_logger.info(f"No warm/cached sandbox for {user_id}, creating new")
         return self._create_for_user(user_id)
 
+    def _has_warm_entry(self) -> bool:
+        """快速判断预热池里是否有可认领的容器（不做 Docker 健康探测）。"""
+        with self._lock:
+            return any(e.state == SandboxState.WARM for e in self._entries.values())
+
     @measured('sandbox.claim_attempt')
     def _claim_from_warm_pool(self, user_id: str) -> Optional[CustomOpenSandbox]:
-        """从预热池中认领一个空闲容器"""
+        """从预热池中认领一个空闲容器。
+
+        认领路径只做内存状态切换和一次健康探测；MongoDB 缓存写入放到后台
+        线程，避免数据库抖动把认领耗时从毫秒级拖到秒级。
+        """
+        started = time.perf_counter()
         with self._lock:
             for entry in self._entries.values():
                 if entry.state == SandboxState.WARM and entry.is_healthy():
@@ -262,8 +419,8 @@ class SandboxManager:
                         f"Claimed warm sandbox {entry.container_name} for {user_id}"
                     )
 
-                    # 异步持久化到 MongoDB
-                    self._persist_to_mongodb(entry)
+                    # 异步持久化到 MongoDB；失败只影响重启恢复，不影响本次认领。
+                    self._schedule_persist(entry)
 
                     # 补充预热池
                     threading.Thread(
@@ -271,6 +428,11 @@ class SandboxManager:
                         daemon=True,
                     ).start()
 
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    sandbox_logger.info(
+                        f"Warm sandbox claim completed in {elapsed_ms:.1f}ms "
+                        f"(target <100ms)"
+                    )
                     return entry.sandbox
 
         return None
@@ -292,16 +454,16 @@ class SandboxManager:
 
         config = SandboxConfig(name=name, runtimes=[])
         sandbox = create_secure_sandbox(config)
+        entry = SandboxEntry(
+            sandbox=sandbox,
+            user_id=user_id,
+            state=SandboxState.CREATING,
+        )
         sandbox.execute(
             "mkdir -p /workspace /workspace/data /workspace/analysis "
             "/workspace/output /skills"
         )
-
-        entry = SandboxEntry(
-            sandbox=sandbox,
-            user_id=user_id,
-            state=SandboxState.CLAIMED,
-        )
+        entry.state = SandboxState.CLAIMED
         entry.claimed_at = datetime.now()
 
         raced_entry = None
@@ -323,7 +485,7 @@ class SandboxManager:
                 pass
             return raced_entry.sandbox
 
-        self._persist_to_mongodb(entry)
+        self._schedule_persist(entry)
         sandbox_logger.info(f"New sandbox created for {user_id}: {name}")
         return sandbox
 
@@ -331,44 +493,63 @@ class SandboxManager:
     # MongoDB 缓存（持久化 user→container 映射）
     # ============================================================
 
+    def _schedule_persist(self, entry: SandboxEntry) -> None:
+        """把 user→container 映射写入 MongoDB 放到后台，避免阻塞认领。"""
+        threading.Thread(
+            target=self._persist_to_mongodb,
+            args=(entry,),
+            daemon=True,
+            name=f"sandbox-persist-{entry.container_name}"[:60],
+        ).start()
+
     def _persist_to_mongodb(self, entry: SandboxEntry):
-        """将沙箱映射持久化到 MongoDB"""
+        """将沙箱映射持久化到 MongoDB（在后台线程中执行）。"""
+        with self._lock:
+            if (
+                self._entries.get(entry.container_name) is not entry
+                or entry.state == SandboxState.DESTROYED
+            ):
+                return
         try:
-            from pymongo import MongoClient
-            import os
-            mongo_uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+            client = _mongo_client(PERSIST_TIMEOUT_MS)
             db_name = os.getenv("MONGODB_DB_NAME", "erp_agent")
-
-            client = MongoClient(mongo_uri, serverSelectionTimeoutMS=3000)
             db = client[db_name]
-
             db.sandbox_cache.update_one(
                 {"user_id": entry.user_id},
                 {"$set": entry.to_dict()},
                 upsert=True,
             )
-            entry.state = SandboxState.CACHED
-            client.close()
+            with self._lock:
+                if (
+                    self._entries.get(entry.container_name) is entry
+                    and entry.state != SandboxState.DESTROYED
+                ):
+                    entry.state = SandboxState.CACHED
             sandbox_logger.debug(f"Persisted sandbox cache for {entry.user_id}")
         except Exception as e:
             sandbox_logger.warning(f"Failed to persist sandbox cache: {e}")
 
-    def _restore_from_mongodb(self, user_id: str) -> Optional[CustomOpenSandbox]:
-        """从 MongoDB 恢复沙箱映射"""
+    def _restore_from_mongodb(
+        self, user_id: str, timeout_ms: int = RESTORE_TIMEOUT_MS
+    ) -> Optional[CustomOpenSandbox]:
+        """从 MongoDB 恢复沙箱映射（缓存查询，短超时，失败即继续认领）。"""
         try:
-            from pymongo import MongoClient
-            import os
             import docker
-            mongo_uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+            client = _mongo_client(timeout_ms)
             db_name = os.getenv("MONGODB_DB_NAME", "erp_agent")
-
-            client = MongoClient(mongo_uri, serverSelectionTimeoutMS=3000)
             db = client[db_name]
 
             doc = db.sandbox_cache.find_one({"user_id": user_id})
-            client.close()
+            self._cache_retry_at = 0.0
 
             if not doc:
+                return None
+
+            if doc.get("security_profile") != SANDBOX_SECURITY_PROFILE:
+                sandbox_logger.info(
+                    "Cached sandbox security profile changed; rebuilding container"
+                )
+                self._cleanup_mongodb_cache(user_id)
                 return None
 
             container_name = doc.get("container_name", "")
@@ -412,22 +593,18 @@ class SandboxManager:
                 docker_client.close()
 
         except Exception as e:
-            sandbox_logger.warning(f"Failed to restore from MongoDB cache: {e}")
+            self._cache_retry_at = time.monotonic() + self._cache_retry_seconds
+            sandbox_logger.debug(f"Sandbox cache restore skipped: {e}")
 
         return None
 
-    def _cleanup_mongodb_cache(self, user_id: str):
+    def _cleanup_mongodb_cache(self, user_id: str, timeout_ms: int = 500):
         """清理 MongoDB 中的无效缓存"""
         try:
-            from pymongo import MongoClient
-            import os
-            mongo_uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+            client = _mongo_client(timeout_ms)
             db_name = os.getenv("MONGODB_DB_NAME", "erp_agent")
-
-            client = MongoClient(mongo_uri, serverSelectionTimeoutMS=3000)
             db = client[db_name]
             db.sandbox_cache.delete_one({"user_id": user_id})
-            client.close()
         except Exception as e:
             sandbox_logger.warning(f"Failed to cleanup MongoDB cache: {e}")
 

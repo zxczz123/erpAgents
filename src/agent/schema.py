@@ -3,7 +3,7 @@
 ProcurementContext、UserPreferences、ChatRequest 等 Pydantic 模型
 定义整个项目中流转的数据结构。这是类型安全的保障——所有请求、响应、上下文都通过这些模型约束。
 """
-from typing import Optional, List, Literal
+from typing import Optional, List, Literal, TypedDict, NotRequired
 from pydantic import BaseModel, Field
 from datetime import datetime
 from enum import Enum
@@ -81,12 +81,19 @@ class DisplayMessage(BaseModel):
 # ============================================================
 
 class Phase(str, Enum):
-    """Harness 工作流阶段（图状态机，非文本猜测）"""
-    thinking = "thinking"      # 思考中（初始态）
+    """Harness 工作流四阶段（图状态机，非文本猜测）
+
+    前端“思考中”动画是传输层状态，不属于图状态机，因此不在这里枚举。
+    """
     planning = "planning"      # Planning：生成任务规划
     executing = "executing"    # Executing：调用工具/子Agent执行
     reviewing = "reviewing"    # Review：评审器校验结果
     result = "result"          # Result：结构化输出最终结果
+
+
+# state 里存字符串（checkpoint 可直接序列化），类型层面用 Literal 约束取值，
+# 避免 phase 退化成任意字符串。
+PhaseValue = Literal["planning", "executing", "reviewing", "result"]
 
 
 class PlanStep(BaseModel):
@@ -118,3 +125,28 @@ class ReviewResult(BaseModel):
     explanation: str = Field(default="", description="评审结论说明")
     criteria: List[dict] = Field(default_factory=list, description="逐条评审标准判定")
     iteration: int = Field(default=0, description="评审迭代次数")
+
+
+# state 中实际存储的是可被 checkpoint 序列化的 dict；这里的 TypedDict 给
+# LangGraph state schema 提供逐字段的类型约束，避免退化成无结构的 Any/dict。
+class PlanStepState(TypedDict):
+    id: str
+    content: str
+    status: Literal["pending", "in_progress", "completed"]
+    result: NotRequired[Optional[str]]
+
+
+class PlanState(TypedDict):
+    steps: List[PlanStepState]
+    created_at: str
+    current_step: Optional[str]
+
+
+class ReviewResultState(TypedDict):
+    verdict: Literal[
+        "satisfied", "needs_revision", "failed",
+        "max_iterations_reached", "grader_error",
+    ]
+    explanation: str
+    criteria: List[dict]
+    iteration: int

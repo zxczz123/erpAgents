@@ -1,9 +1,26 @@
-# 一键拉起 mongo、mock-erp、mcp-server、backend、frontend。
+# 一键拉起 mysql、erp-server、mongo、mcp-server、backend、frontend。
 # 沙箱默认 SANDBOX_BACKEND=state，且本文件不挂载 docker.sock。
 # 真 Docker 沙箱见 docker-compose.docker-sandbox.yml，不要把 sock 加进这个默认文件。
 # 密钥只从运行环境或本地未提交的 .env 读取，这里的默认值都是占位符。
 
 services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: "123123"
+      MYSQL_DATABASE: motoparts_erp
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123123"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
   mongo:
     image: mongo:7
     restart: unless-stopped
@@ -16,33 +33,31 @@ services:
       retries: 12
       start_period: 20s
 
-  mock-erp:
-    build: .
+  erp-server:
+    build: ./erp-server
     restart: unless-stopped
     environment:
-      MOCK_ERP_HOST: 0.0.0.0
-      MOCK_ERP_PORT: "8081"
-    command: ["python", "-m", "deploy.mock_erp"]
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/motoparts_erp?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: root
+      SPRING_DATASOURCE_PASSWORD: "123123"
+      SERVER_PORT: "8081"
     ports:
       - "8081:8081"
+    depends_on:
+      mysql:
+        condition: service_healthy
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=3)",
-        ]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/health"]
       interval: 10s
       timeout: 5s
-      retries: 12
-      start_period: 30s
+      retries: 18
+      start_period: 60s
 
   mcp-server:
     build: .
     restart: unless-stopped
     environment:
-      ERP_BASE_URL: http://mock-erp:8081
+      ERP_BASE_URL: http://erp-server:8081
       MCP_HOST: 0.0.0.0
       MCP_PORT: "9000"
       HTTP_TIMEOUT: "30"
@@ -56,7 +71,7 @@ services:
     depends_on:
       mongo:
         condition: service_healthy
-      mock-erp:
+      erp-server:
         condition: service_healthy
     healthcheck:
       test:
@@ -80,7 +95,7 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
       MONGODB_URI: mongodb://mongo:27017
       MONGODB_DB_NAME: ${MONGODB_DB_NAME:-erp_agent}
-      ERP_BASE_URL: http://mock-erp:8081
+      ERP_BASE_URL: http://erp-server:8081
       MCP_SERVER_URL: http://mcp-server:9000
       SANDBOX_BACKEND: ${SANDBOX_BACKEND:-state}
       SANDBOX_ALLOW_LOCAL_FALLBACK: ${SANDBOX_ALLOW_LOCAL_FALLBACK:-false}
@@ -129,3 +144,6 @@ services:
       timeout: 8s
       retries: 12
       start_period: 40s
+
+volumes:
+  mysql-data:

@@ -1,6 +1,6 @@
 "use client";
 
-import { Brain, ListChecks, Cog, SearchCheck, CheckCircle2 } from "lucide-react";
+import { Brain, ListChecks, Cog, SearchCheck, CheckCircle2, AlertCircle } from "lucide-react";
 
 interface Props {
   phase: string;
@@ -24,6 +24,18 @@ const PHASE_ORDER = ["thinking", "planning", "executing", "reviewing", "done"];
  */
 export default function HarnessPhaseBar({ phase, phaseLabel, visible }: Props) {
   if (!visible || phase === "idle") return null;
+
+  if (phase === "error") {
+    return (
+      <div className="px-6 py-2 bg-red-50 border-b border-red-100 animate-fade-in">
+        <div className="flex items-center justify-center gap-2 max-w-lg mx-auto text-red-700">
+          <AlertCircle size={16} />
+          <span className="text-sm font-medium">{phaseLabel || "运行失败"}</span>
+          <span className="text-xs text-red-500">请查看下方错误信息</span>
+        </div>
+      </div>
+    );
+  }
 
   const currentIdx = PHASE_ORDER.indexOf(phase);
 

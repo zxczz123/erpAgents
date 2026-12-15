@@ -3,11 +3,21 @@
 LLM、Store、Checkpointer、沙箱连接参数
 """
 import os
+from langchain_core.language_models import BaseChatModel
 from langchain_deepseek import ChatDeepSeek
+from langchain_openai import ChatOpenAI
 from .env_utils import get_env, get_env_int
 from .mcp_tools_bean import build_interrupt_on
 
 # ============ LLM 配置 ============
+# LLM_PROVIDER 决定用哪家模型：
+#   deepseek（默认）→ ChatDeepSeek，DeepSeek 原生接口，支持 thinking 开关
+#   zhipu           → ChatOpenAI，智谱 GLM 的 OpenAI 兼容接口 /api/paas/v4
+# 注意：智谱「托管 Agent」接口 https://agent-api.bigmodel.cn/api/agent/managed
+# 是 agent/session 语义（先建 agent、再建 session、再发消息），不是 chat/completions，
+# 不能直接当 LangChain 的 ChatModel；这里走同一 Key 可用的标准对话接口。
+LLM_PROVIDER = (get_env("LLM_PROVIDER", "deepseek") or "deepseek").strip().lower()
+
 LLM_MODEL = get_env("LLM_MODEL", "deepseek-flash")
 LLM_BASE_URL = get_env("LLM_BASE_URL", "https://api.deepseek.com")
 LLM_API_KEY = get_env("DEEPSEEK_API_KEY", "")
@@ -15,14 +25,39 @@ LLM_TEMPERATURE = 0.1
 LLM_MAX_TOKENS = 4096
 LLM_REASONING_EFFORT = get_env("LLM_REASONING_EFFORT", "high")
 
+# ---- 智谱 GLM（OpenAI 兼容协议）----
+ZHIPU_API_KEY = get_env("ZHIPU_API_KEY", "")
+ZHIPU_BASE_URL = get_env("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")
+ZHIPU_MODEL = get_env("ZHIPU_MODEL", "glm-5.3-flash")
+# GLM-5.3 系列「只支持思考模式」，无法关闭；只能用 low/high/max 调强度。
+# 因此 thinking=False（原本给 grader 用）在这里映射为低强度思考，而不是关闭。
+ZHIPU_REASONING_EFFORT = get_env("ZHIPU_REASONING_EFFORT", "high")
+ZHIPU_REASONING_EFFORT_LOW = get_env("ZHIPU_REASONING_EFFORT_LOW", "low")
+
 
 def get_llm(*, thinking: bool = True, timeout: float | None = None,
-            max_retries: int = 2, max_tokens: int = LLM_MAX_TOKENS) -> ChatDeepSeek:
-    """获取 DeepSeek 模型实例。
+            max_retries: int = 2, max_tokens: int = LLM_MAX_TOKENS) -> BaseChatModel:
+    """获取对话模型实例（按 LLM_PROVIDER 选择 DeepSeek 或 智谱 GLM）。
 
-    主 Agent 使用思考模式；需要强制结构化输出的内部评审器使用
-    非思考模式，避免 DeepSeek 拒绝 ``tool_choice`` 参数。
+    - DeepSeek：主 Agent 用思考模式；需要强制结构化输出的内部评审器用非思考
+      模式，避免 DeepSeek 拒绝 ``tool_choice`` 参数。
+    - 智谱 GLM：GLM-5.3 系列无法关闭思考，只能用 reasoning_effort 调强度，
+      所以 ``thinking=False`` 映射为低强度思考（low），仍可做结构化输出。
     """
+    if LLM_PROVIDER == "zhipu":
+        zhipu_kwargs = {
+            "model": ZHIPU_MODEL,
+            "base_url": ZHIPU_BASE_URL,
+            "api_key": ZHIPU_API_KEY,
+            "temperature": LLM_TEMPERATURE,
+            "max_tokens": max_tokens,
+            "max_retries": max_retries,
+            "reasoning_effort": ZHIPU_REASONING_EFFORT if thinking else ZHIPU_REASONING_EFFORT_LOW,
+        }
+        if timeout is not None:
+            zhipu_kwargs["timeout"] = timeout
+        return ChatOpenAI(**zhipu_kwargs)
+
     common_kwargs = {
         "model": LLM_MODEL,
         "base_url": LLM_BASE_URL,
@@ -100,6 +135,9 @@ def skills_store_namespace(user_id: str) -> tuple[str, str]:
 # ============ Agent 配置 ============
 MAX_MODEL_CALLS = get_env_int("MAX_MODEL_CALLS", 50)
 MAX_TOOL_CALLS = get_env_int("MAX_TOOL_CALLS", 30)
+# 本项目中间件栈较深（每个 hook 都是图节点），LangGraph 默认 25 步会在
+# 正常的一轮对话里触发 GraphRecursionError，表现为“模型没回、状态却完成”。
+AGENT_RECURSION_LIMIT = get_env_int("AGENT_RECURSION_LIMIT", 80)
 SUMMARIZATION_THRESHOLD = 0.85  # 85% 上下文窗口时触发摘要
 
 # ============ 中断配置 ============

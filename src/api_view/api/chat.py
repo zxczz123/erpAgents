@@ -29,6 +29,25 @@ def sse_event(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _stream_error_message(exc: Exception) -> str:
+    """把内部异常翻译成用户能处理的中文错误。"""
+    text = str(exc)
+    name = type(exc).__name__
+    if name == "GraphRecursionError" or "Recursion limit" in text:
+        return (
+            "任务执行步数超过上限，已停止本轮。常见原因是工具/沙箱异常导致循环；"
+            "请重试一次，仍失败请检查后端日志。"
+        )
+    if "sandbox_unavailable" in text or "Failed to download" in text:
+        return (
+            "沙箱不可用：Docker 未启动或连接失败。对话模型仍可用，但文件/图表等"
+            "沙箱工具需要 Docker；请启动 Docker，或把 SANDBOX_BACKEND 设为 state 后重启后端。"
+        )
+    if any(word in text.lower() for word in ("authentication", "api key", "unauthorized", "401")):
+        return "模型鉴权失败：请检查 .env 中的模型 API Key、provider 和 base_url。"
+    return f"服务内部错误：{text[:200]}"
+
+
 # Harness 阶段 → 前端展示文案
 PHASE_LABELS = {
     "planning": "📝 规划中",
@@ -91,7 +110,7 @@ async def stream_chat_response(
     thinking_emitted = False
     phase = "thinking"  # 当前阶段: thinking → planning → executing → reviewing → result
     last_phase = "thinking"  # 上次已发射的阶段（去重）
-    last_todos_sig = None  # 上次已发射的 todo 列表签名（去重）
+    last_plan_sig = None  # 上次已发射的结构化计划签名（去重）
     last_review_sig = None
     harness_trace: list = []  # Harness 阶段流转 trace（P3 可观测）
 
@@ -166,25 +185,47 @@ async def stream_chat_response(
                             "label": label,
                         })
 
-                    # --- 结构化 todo 列表（来自 TodoListMiddleware 的 write_todos 状态）---
-                    todos = chunk.get("todos")
-                    if todos is not None:
-                        todos_sig = json.dumps(todos, ensure_ascii=False, sort_keys=True)
-                        if todos_sig != last_todos_sig:
-                            last_todos_sig = todos_sig
+                    # --- 结构化 plan（优先）与 framework todos（兼容回退）---
+                    plan = chunk.get("plan")
+                    steps = plan.get("steps") if isinstance(plan, dict) else None
+                    if steps:
+                        plan_sig = json.dumps(steps, ensure_ascii=False, sort_keys=True)
+                        if plan_sig != last_plan_sig:
+                            last_plan_sig = plan_sig
                             plan_items = [
                                 {
-                                    "id": f"todo-{i}",
-                                    "content": t.get("content", ""),
-                                    "status": t.get("status", "pending"),
+                                    "id": str(step.get("id") or f"step-{i}"),
+                                    "content": step.get("content", ""),
+                                    "status": step.get("status", "pending"),
                                 }
-                                for i, t in enumerate(todos)
+                                for i, step in enumerate(steps)
+                                if isinstance(step, dict)
                             ]
                             if plan_items:
                                 yield sse_event("todo_update", {
-                                    "phase": "planning",
+                                    "phase": new_phase or "planning",
                                     "todos": plan_items,
                                 })
+                    else:
+                        todos = chunk.get("todos")
+                        if todos is not None:
+                            todos_sig = json.dumps(todos, ensure_ascii=False, sort_keys=True)
+                            if todos_sig != last_plan_sig:
+                                last_plan_sig = todos_sig
+                                plan_items = [
+                                    {
+                                        "id": f"todo-{i}",
+                                        "content": t.get("content", ""),
+                                        "status": t.get("status", "pending"),
+                                    }
+                                    for i, t in enumerate(todos)
+                                    if isinstance(t, dict)
+                                ]
+                                if plan_items:
+                                    yield sse_event("todo_update", {
+                                        "phase": "planning",
+                                        "todos": plan_items,
+                                    })
 
                     # --- 中断检测 ---
                     # LangGraph emits __interrupt__; retain the legacy state key.
@@ -257,6 +298,18 @@ async def stream_chat_response(
                 # or a user-visible tool invocation.
                 metadata = chunk[1] if isinstance(chunk, (tuple, list)) and len(chunk) > 1 else {}
                 if isinstance(metadata, dict) and "review_router" in (metadata.get("tags") or []):
+                    continue
+                # 评审器（grader）的 token 不能混进主回答；它应通过
+                # rubric_evaluation_* 自定义事件展示。否则最终回答尾部会
+                # 出现 {"result":"satisfied",...} 这类 JSON。
+                if isinstance(metadata, dict) and any(
+                    str(key).startswith("rubric_grader") for key in metadata
+                ):
+                    continue
+                # 评审器可能以内联节点方式产出 token，节点名是
+                # SafeRubricMiddleware.after_agent；同样不能进入主回答。
+                node_name = str(metadata.get("langgraph_node", "")) if isinstance(metadata, dict) else ""
+                if "Rubric" in node_name or "grader" in node_name.lower():
                     continue
                 # chunk 格式: (message_chunk, metadata_dict)
                 if isinstance(chunk, (list, tuple)) and len(chunk) >= 1:
@@ -371,12 +424,17 @@ async def stream_chat_response(
             title = message[:20] + "..." if len(message) > 20 else message
             await agent_loader.save_conversation(thread_id, user_id, title)
 
-        yield sse_event("done", {"thread_id": thread_id, "interrupted": False})
+        yield sse_event("done", {"thread_id": thread_id, "interrupted": False, "success": True})
 
     except Exception as e:
         web_logger.error(f"Stream error for thread {thread_id}: {e}", exc_info=True)
-        yield sse_event("error", {"message": f"服务内部错误: {str(e)[:200]}"})
-        yield sse_event("done", {"thread_id": thread_id, "interrupted": False})
+        yield sse_event("error", {"message": _stream_error_message(e)})
+        # success=false 让前端不要把异常轮次显示为“已完成”。
+        yield sse_event("done", {
+            "thread_id": thread_id,
+            "interrupted": False,
+            "success": False,
+        })
     finally:
         reset_runtime(runtime_tokens)
         reset_sandbox(sandbox_token)

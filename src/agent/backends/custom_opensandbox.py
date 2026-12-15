@@ -325,7 +325,7 @@ class CustomOpenSandbox(BaseSandbox):
         sandbox_logger.info("Docker sandbox disconnected")
 
     def destroy_container(self):
-        """强制停止并删除容器（由 SandboxManager 调用）"""
+        """强制停止并删除容器，同时清理该容器专用的命名卷。"""
         if self._container:
             try:
                 self._container.stop(timeout=5)
@@ -335,7 +335,18 @@ class CustomOpenSandbox(BaseSandbox):
                 sandbox_logger.warning(f"Error destroying container: {e}")
             finally:
                 self._container = None
+        # 命名卷不会随 container.remove() 自动删除；不清理会在 Docker 中
+        # 每个用户/每次重建都残留一对 erp-ws-* / erp-skills-* 卷。
         if self._client:
+            for volume_name in (
+                f"erp-ws-{self._container_name}"[:63],
+                f"erp-skills-{self._container_name}"[:63],
+            ):
+                try:
+                    self._client.volumes.get(volume_name).remove(force=True)
+                    sandbox_logger.info(f"Volume removed: {volume_name}")
+                except Exception:
+                    pass
             self._client.close()
             self._client = None
 

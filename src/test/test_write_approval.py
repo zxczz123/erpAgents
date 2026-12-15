@@ -68,7 +68,7 @@ def order_json(quantity, price, total, number="PO-TEST-1"):
 
 class WriteToolAuditTests(unittest.TestCase):
     def test_write_catalog_covers_eight_tools_and_main_interrupt(self):
-        self.assertGreaterEqual(len(WRITE_TOOLS), 8)
+        self.assertEqual(len(WRITE_TOOLS), 8)
         self.assertEqual(set(INTERRUPT_ON_TOOLS), set(WRITE_TOOLS))
         for name, spec in INTERRUPT_ON_TOOLS.items():
             self.assertIn("approve", spec["allowed_decisions"])
@@ -751,6 +751,18 @@ class PersistenceFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(erp.writes, 1)
         self.assertEqual(first, second)
         self.assertTrue(any("APPROVAL_STORE_ALLOW_MEMORY=1" in line for line in logs.output))
+
+    def test_unexpected_storage_error_still_refuses_erp_write(self):
+        from src.agent.approval_store import write_authorization
+        from src.agent.approval_store import set_approval_store
+
+        class BrokenStore:
+            def get(self, _approval_id):
+                raise RuntimeError("db connection reset")
+
+        set_approval_store(BrokenStore())
+        denied = write_authorization("ap-storage-error", "order_create")
+        self.assertIn("拒绝写入 ERP", denied)
 
     def test_startup_warns_only_when_memory_fallback_enabled(self):
         from src.mcp_server.persistence import warn_if_memory_fallback_enabled

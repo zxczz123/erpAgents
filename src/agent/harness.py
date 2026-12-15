@@ -26,7 +26,15 @@ from typing_extensions import NotRequired, TypedDict
 from langchain.agents.middleware import AgentMiddleware, Runtime
 from langchain.agents.middleware.types import AgentState, PrivateStateAttr
 
-from .schema import Phase, ReviewResult, Plan, PlanStep
+from .schema import (
+    Phase,
+    PhaseValue,
+    ReviewResult,
+    Plan,
+    PlanStep,
+    PlanState,
+    ReviewResultState,
+)
 from .log_utils import agent_logger
 
 # DSL 配置文件路径
@@ -40,14 +48,14 @@ class HarnessPhaseState(AgentState):
     因此这些字段会出现在 checkpoint 和 values 流中（可观测、可恢复）。
     """
 
-    phase: NotRequired[str]
+    phase: NotRequired[PhaseValue]
     """当前阶段：planning / executing / reviewing / result（见 schema.Phase）"""
 
-    plan: NotRequired[dict]
-    """结构化任务规划（schema.Plan 序列化后的 dict）"""
+    plan: NotRequired[PlanState | None]
+    """结构化任务规划（schema.Plan 序列化后的 dict，字段级类型见 PlanState）"""
 
-    review_result: NotRequired[dict]
-    """评审结果（schema.ReviewResult 序列化后的 dict）"""
+    review_result: NotRequired[ReviewResultState | None]
+    """评审结果（schema.ReviewResult 序列化后的 dict；每轮开始时清空为 None）"""
 
     _harness_rubric_source: NotRequired[Annotated[str, PrivateStateAttr]]
     """记录 rubric 是否由本中间件自动注入，用于跨 checkpoint 清理旧 rubric。"""
@@ -269,11 +277,39 @@ class HarnessPhaseMiddleware(AgentMiddleware):
         self._config = load_harness_config(config_path)
         from .review_policy import ReviewPolicy
         self._review_policy = ReviewPolicy(self._config, router_model)
+        # 阶段顺序来自 DSL；配置缺失时回退到四阶段固定顺序。
+        configured = [
+            str(item.get("name"))
+            for item in (self._config.get("phases") or [])
+            if isinstance(item, dict) and item.get("name")
+        ]
+        self._phase_order = configured or [p.value for p in Phase]
         self.tools = []
 
     @property
     def name(self) -> str:
         return "HarnessPhaseMiddleware"
+
+    def _advance(self, state: Any, desired: str) -> str:
+        """校验阶段流转，禁止 result 回退等非法迁移。
+
+        唯一允许的“回退”是 Review 未通过后回到 Executing 重做；其余情况
+        只允许沿 planning → executing → reviewing → result 前进。
+        """
+        current = state.get("phase") if isinstance(state, dict) else None
+        if not current or current == desired:
+            return desired
+        order = self._phase_order
+        if current not in order or desired not in order:
+            return desired
+        if order.index(desired) >= order.index(current):
+            return desired
+        if current == Phase.reviewing.value and desired == Phase.executing.value:
+            return desired
+        agent_logger.warning(
+            f"Blocked invalid phase transition: {current} -> {desired}"
+        )
+        return current
 
     def before_agent(self, state: Any, runtime: Runtime) -> dict[str, Any] | None:
         """执行前：按需注入 rubric + 置初始阶段为 planning。
@@ -297,7 +333,12 @@ class HarnessPhaseMiddleware(AgentMiddleware):
 
         messages = state.get("messages", [])
         if messages and getattr(messages[-1], "tool_calls", None):
-            updates["phase"] = Phase.executing.value
+            updates["phase"] = self._advance(state, Phase.executing.value)
+        elif messages and state.get("rubric"):
+            # 模型给出最终答复且本轮有 rubric：评审器即将在 after_agent 运行，
+            # 先把 Review 阶段写入 state，让前端/checkpoint 看到完整四阶段，
+            # 而不是只在评审失败打回时才出现 reviewing。
+            updates["phase"] = self._advance(state, Phase.reviewing.value)
 
         # 同步 todos → plan（让 plan 字段真正生效）
         todos = state.get("todos")
@@ -340,9 +381,11 @@ class HarnessPhaseMiddleware(AgentMiddleware):
 
         # 阶段流转：needs_revision 表示评审未通过、将打回重做 → reviewing；
         # 其余（satisfied/failed/超限/异常/无 rubric）均为终态 → result
-        if status == "needs_revision":
-            updates["phase"] = Phase.reviewing.value
-        else:
-            updates["phase"] = Phase.result.value
+        desired = (
+            Phase.reviewing.value
+            if status == "needs_revision"
+            else Phase.result.value
+        )
+        updates["phase"] = self._advance(state, desired)
 
         return updates

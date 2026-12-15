@@ -76,7 +76,15 @@ def _upload_project_to_sandbox(sandbox) -> bool:
 
         # 仅使用 BaseSandbox 的公开协议上传；这样 SandboxBackendProxy 热替换
         # 底层容器后，项目上传仍能工作，且不会依赖 Docker 私有 _container。
-        archive_path = "/tmp/erp-agent-project.tar.gz"
+        #
+        # 中转包必须落在**卷挂载点**（/workspace）里，原因有两条，都实测过：
+        #   1) 容器以 --read-only 启动时，archive API 写根文件系统（以及 /tmp 这种
+        #      tmpfs）会 400 “container rootfs is marked read-only”；
+        #   2) tmpfs 上 put_archive 会返回 200 但**静默丢文件**，随后 tar 报 No such file。
+        # 而命名卷 /workspace 在 --read-only 容器里仍可写，且 archive API 正常。
+        archive_dir = "/workspace/.bootstrap"
+        sandbox.execute(f"mkdir -p '{archive_dir}'")
+        archive_path = f"{archive_dir}/erp-agent-project.tar.gz"
         responses = sandbox.upload_files([(archive_path, data)])
         errors = [getattr(item, "error", None) for item in responses]
         if not responses or any(errors):
@@ -140,6 +148,21 @@ def _load_skills_prompt(skills_dir: Path) -> str:
     """
     from .progressive_skills import SkillCatalog
     return SkillCatalog(skills_dir).index()
+
+
+def _load_agent_manual() -> str:
+    """读取本地 AGENTS.md 操作手册。
+
+    DeepAgents 的 ``memory=`` 参数是按 **后端路径**（沙箱内路径）读取的，
+    直接传 Windows 主机绝对路径会在沙箱不可用时让 MemoryMiddleware 抛
+    ``sandbox_unavailable``，整轮对话连模型都到不了。这里改为在构建 Agent
+    时从本地读取并拼进系统提示词，保证“模型可用”不依赖 Docker 沙箱。
+    """
+    try:
+        return (MEMORY_DIR / "AGENTS.md").read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        agent_logger.warning(f"Agent manual unavailable: {exc}")
+        return ""
 
 
 async def precompute_agent_context(
@@ -285,8 +308,6 @@ def create_main_agent(
     from .tools.document_generator import generate_document, generate_table_report
 
     mcp_tools = load_mcp_tools_sync()
-    # 名字像写操作、却没有进入 WRITE_TOOLS 的 MCP 工具，默认拒绝启动。
-    enforce_write_tool_coverage([tool.name for tool in mcp_tools])
     from ..mcp_server.persistence import warn_if_memory_fallback_enabled
     warn_if_memory_fallback_enabled(agent_logger)
     custom_tools = [generate_chart, web_search, web_fetch, install_skill, list_user_skills, request_order_info,
@@ -307,6 +328,11 @@ def create_main_agent(
                                  sandbox=managed_sandbox)
     skill_read_tools = skill_catalog.tools()
     all_tools.extend(skill_read_tools)
+
+    # 写工具审计覆盖 MCP、自定义与技能读取三类工具，而不只是 MCP：
+    # 名字像写操作却没有进入 WRITE_TOOLS 的工具默认拒绝启动，避免出现
+    # 绕过审批中断的“野生写工具”。
+    enforce_write_tool_coverage([tool.name for tool in all_tools])
 
     agent_logger.info(
         f"Tools loaded: {len(mcp_tools)} MCP + {len(custom_tools)} custom + "
@@ -413,6 +439,10 @@ def create_main_agent(
     # 注入子Agent委派上下文协议
     if delegation_prompt:
         system_prompt += delegation_prompt
+    # AGENTS.md 走本地读取，不依赖沙箱后端；沙箱不可用时模型仍能启动。
+    agent_manual = _load_agent_manual()
+    if agent_manual:
+        system_prompt += "\n\n## Agent 操作手册（AGENTS.md）\n\n" + agent_manual
 
     # ===== 6.5 仅注入动态目录占位符，正文/资源由只读工具按需返回 =====
     system_prompt += "\n" + SLOT
@@ -420,6 +450,8 @@ def create_main_agent(
     # ===== 7. 创建 Agent =====
     # 自定义渐进披露支持中文路径；不再把全部 SKILL.md 放入系统提示。
     # skills=None 防止框架与本项目双重加载；文件仍由原同步/恢复中间件准备。
+    # memory=None：AGENTS.md 已在上面的 system_prompt 中注入，避免
+    # MemoryMiddleware 按沙箱路径下载、在 Docker 不可用时阻断整轮对话。
     agent = create_deep_agent(
         model=llm,
         tools=all_tools,
@@ -427,7 +459,7 @@ def create_main_agent(
         middleware=middlewares,
         subagents=subagents if subagents else None,
         skills=None,
-        memory=[str(MEMORY_DIR / "AGENTS.md")],
+        memory=None,
         backend=composite_backend,
         interrupt_on=INTERRUPT_ON_TOOLS,
         checkpointer=checkpointer,

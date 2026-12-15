@@ -17,11 +17,18 @@
 import os
 import base64
 from pathlib import Path
+from urllib.parse import quote
+
 from langchain_core.tools import tool
 
 from ..log_utils import agent_logger
 
 DOWNLOAD_DIR = Path(__file__).parent.parent.parent / "download"
+
+
+def _download_url(filename: str) -> str:
+    """生成可放进 Markdown 的下载链接（中文/空格文件名需 URL 编码）。"""
+    return f"http://localhost:8000/api/download/{quote(filename)}"
 
 
 def _get_docker_container():
@@ -58,16 +65,40 @@ def download_sandbox_file(remote_path: str, filename: str = "") -> str:
     - 返回 HTTP 下载链接
 
     Args:
-        remote_path: 沙箱内的文件路径（如 /workspace/report.md, /tmp/chart.png）
+        remote_path: 沙箱内的文件路径（如 /workspace/charts/chart.png）
         filename: 下载后的文件名（默认使用原文件名）
 
     Returns:
-        下载链接和本地路径，或错误信息
+        下载链接和文件大小，或错误信息
     """
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
     if not filename:
         filename = Path(remote_path).name
+
+    # === 方式0：优先使用当前请求绑定的沙箱（多用户隔离，避免扫到别人的容器）===
+    from ..backends.sandbox_holder import get_sandbox
+
+    sandbox = get_sandbox()
+    if sandbox is not None:
+        try:
+            if not sandbox.file_exists(remote_path):
+                return f"文件不存在于沙箱中: {remote_path}"
+            content = sandbox.read_file_bytes(remote_path)
+            target = DOWNLOAD_DIR / filename
+            target.write_bytes(content)
+            download_url = _download_url(filename)
+            agent_logger.info(
+                f"File downloaded from bound sandbox: {remote_path} -> {target} ({len(content)} bytes)"
+            )
+            return (
+                f"✅ 文件已从沙箱下载!\n"
+                f"沙箱路径: {remote_path}\n"
+                f"文件大小: {len(content) / 1024:.1f} KB\n"
+                f"下载链接: [点击下载]({download_url})"
+            )
+        except Exception as e:
+            agent_logger.warning(f"Bound sandbox download failed, trying Docker fallback: {e}")
 
     # === 方式1：从 Docker 沙箱下载 ===
     container, docker_client = _get_docker_container()
@@ -107,7 +138,7 @@ def download_sandbox_file(remote_path: str, filename: str = "") -> str:
 
             docker_client.close()
 
-            download_url = f"http://localhost:8000/api/download/{filename}"
+            download_url = _download_url(filename)
             agent_logger.info(
                 f"File downloaded from sandbox: {remote_path} -> {target} ({len(content)} bytes)"
             )
@@ -115,8 +146,7 @@ def download_sandbox_file(remote_path: str, filename: str = "") -> str:
                 f"✅ 文件已从沙箱下载!\n"
                 f"沙箱路径: {remote_path}\n"
                 f"文件大小: {file_size / 1024:.1f} KB\n"
-                f"下载链接: {download_url}\n"
-                f"本地路径: {target}"
+                f"下载链接: [点击下载]({download_url})"
             )
 
         except Exception as e:
@@ -135,14 +165,13 @@ def download_sandbox_file(remote_path: str, filename: str = "") -> str:
         import shutil
         shutil.copy2(source, target)
 
-        download_url = f"http://localhost:8000/api/download/{filename}"
+        download_url = _download_url(filename)
         agent_logger.info(f"File downloaded (local fallback): {source} -> {target}")
         return (
             f"✅ 文件已下载!\n"
             f"路径: {remote_path}\n"
             f"文件大小: {source.stat().st_size / 1024:.1f} KB\n"
-            f"下载链接: {download_url}\n"
-            f"本地路径: {target}\n"
+            f"下载链接: [点击下载]({download_url})\n"
             f"(注: 沙箱不可用，使用本地文件)"
         )
 
@@ -165,6 +194,14 @@ def list_sandbox_files(path: str = "/workspace") -> str:
     Returns:
         文件列表
     """
+    from ..backends.sandbox_holder import get_sandbox
+
+    sandbox = get_sandbox()
+    if sandbox is not None:
+        result = sandbox.execute(f"ls -lah '{path}'")
+        output = result.output or ""
+        return f"沙箱目录 {path}:\n{output}" if output else f"目录为空: {path}"
+
     container, docker_client = _get_docker_container()
     if container is None:
         return "沙箱不可用"

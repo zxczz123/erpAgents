@@ -1,7 +1,8 @@
-"""真实进程：后端保持运行，停掉 MCP 再拉起，90 秒内新请求接回 23 个工具。
+﻿"""真实进程：后端保持运行，停掉 MCP 再拉起，90 秒内新请求接回 23 个工具。
 
 单独由 CI 的 integration job 执行，不进 `scripts/run_tests.py`。
-需要本机或 CI 服务里已有 MongoDB。探针只在 ERP_SESSION_PROBE=1 时打开。
+需要本机或 CI 服务里已有 MongoDB，以及已打包的 Spring Boot ERP（MySQL）。
+探针只在 ERP_SESSION_PROBE=1 时打开。
 """
 from __future__ import annotations
 
@@ -21,8 +22,15 @@ EXPECTED_TOOLS = 23
 RECOVERY_LIMIT_SECONDS = 90
 BACKEND_PORT = int(os.getenv("RECOVERY_BACKEND_PORT", "18000"))
 MCP_PORT = int(os.getenv("RECOVERY_MCP_PORT", "19000"))
-MOCK_PORT = int(os.getenv("RECOVERY_MOCK_PORT", "18081"))
+ERP_PORT = int(os.getenv("RECOVERY_ERP_PORT", "18081"))
+ERP_JAR = ROOT / "erp-server" / "target" / "erp-server.jar"
 MONGO_URI = os.getenv("MONGODB_URI", "mongodb://127.0.0.1:27017")
+ERP_DB_URL = os.getenv(
+    "SPRING_DATASOURCE_URL",
+    "jdbc:mysql://127.0.0.1:3306/motoparts_erp"
+    "?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai"
+    "&allowPublicKeyRetrieval=true&useSSL=false",
+)
 USER_ID = "mcp-process-recovery"
 
 
@@ -118,22 +126,29 @@ def _base_env() -> dict:
 def main() -> int:
     logs = Path(os.getenv("RECOVERY_LOG_DIR", "/tmp/mcp-recovery"))
     logs.mkdir(parents=True, exist_ok=True)
-    for port in (BACKEND_PORT, MCP_PORT, MOCK_PORT):
+    for port in (BACKEND_PORT, MCP_PORT, ERP_PORT):
         _free(port)
     python = sys.executable
-    mock = mcp = backend = None
+    erp = mcp = backend = None
+    if not ERP_JAR.exists():
+        print(f"RECOVERY SKIP: 未找到 {ERP_JAR}，先运行 mvn -f erp-server/pom.xml package -DskipTests", file=sys.stderr)
+        return 2
     try:
-        mock_env = _base_env()
-        mock_env["MOCK_ERP_HOST"] = "127.0.0.1"
-        mock_env["MOCK_ERP_PORT"] = str(MOCK_PORT)
-        mock = _spawn([python, "-m", "deploy.mock_erp"], mock_env, logs / "mock-erp.log")
-        _wait_http(f"http://127.0.0.1:{MOCK_PORT}/health", 30)
+        erp_env = _base_env()
+        erp_env.update({
+            "SPRING_DATASOURCE_URL": ERP_DB_URL,
+            "SPRING_DATASOURCE_USERNAME": os.getenv("SPRING_DATASOURCE_USERNAME", "root"),
+            "SPRING_DATASOURCE_PASSWORD": os.getenv("SPRING_DATASOURCE_PASSWORD", "123123"),
+            "SERVER_PORT": str(ERP_PORT),
+        })
+        erp = _spawn(["java", "-jar", str(ERP_JAR)], erp_env, logs / "erp.log")
+        _wait_http(f"http://127.0.0.1:{ERP_PORT}/health", 120)
 
         backend_env = _base_env()
         backend_env.update({
             "ERP_SESSION_PROBE": "1",
             "MCP_SERVER_URL": f"http://127.0.0.1:{MCP_PORT}",
-            "ERP_BASE_URL": f"http://127.0.0.1:{MOCK_PORT}",
+            "ERP_BASE_URL": f"http://127.0.0.1:{ERP_PORT}",
             "MCP_DEGRADED_SESSION_TTL_SECONDS": os.getenv("MCP_DEGRADED_SESSION_TTL_SECONDS", "60"),
         })
         backend = _spawn(
@@ -156,7 +171,7 @@ def main() -> int:
         mcp_env.update({
             "MCP_HOST": "127.0.0.1",
             "MCP_PORT": str(MCP_PORT),
-            "ERP_BASE_URL": f"http://127.0.0.1:{MOCK_PORT}",
+            "ERP_BASE_URL": f"http://127.0.0.1:{ERP_PORT}",
         })
         started = time.monotonic()
         mcp = _spawn([python, "-m", "src.mcp_server.server_main"], mcp_env, logs / "mcp.log")
@@ -190,7 +205,7 @@ def main() -> int:
         return 0
     except Exception as exc:
         print(f"RECOVERY FAIL: {exc}", file=sys.stderr)
-        for name, proc in ("mock-erp", mock), ("mcp", mcp), ("backend", backend):
+        for name, proc in ("erp", erp), ("mcp", mcp), ("backend", backend):
             print(f"----- {name} -----", file=sys.stderr)
             print(_tail(logs / f"{name}.log"), file=sys.stderr)
             if proc is not None:
@@ -199,7 +214,7 @@ def main() -> int:
     finally:
         _stop(mcp)
         _stop(backend)
-        _stop(mock)
+        _stop(erp)
 
 
 if __name__ == "__main__":

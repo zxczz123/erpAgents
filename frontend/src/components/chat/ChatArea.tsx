@@ -22,6 +22,7 @@ interface Props {
   pendingQueue: string[];
   phase: string;
   phaseLabel: string;
+  error?: string | null;
   onSend: (msg: string) => void;
   onSupplement: (text: string) => void;
   onResume: (resume: Record<string, unknown>) => void;
@@ -38,6 +39,7 @@ export default function ChatArea({
   pendingQueue,
   phase,
   phaseLabel,
+  error,
   onSend,
   onSupplement,
   onResume,
@@ -61,7 +63,7 @@ export default function ChatArea({
       <TodoListPanel items={todoItems} visible={todoVisible} />
 
       {/* Harness 阶段指示器 */}
-      <HarnessPhaseBar phase={phase} phaseLabel={phaseLabel} visible={streaming || phase === "done"} />
+      <HarnessPhaseBar phase={phase} phaseLabel={phaseLabel} visible={streaming || phase === "done" || phase === "error"} />
 
       {/* 消息区域 / 欢迎页 */}
       {hasMessages ? (
@@ -84,6 +86,13 @@ export default function ChatArea({
           onSupplement={onSupplement}
           onResume={onResume}
         />
+      )}
+
+      {/* 运行失败信息 */}
+      {error && (
+        <div className="mx-6 mb-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700">
+          {error}
+        </div>
       )}
 
       {/* 输入区 */}

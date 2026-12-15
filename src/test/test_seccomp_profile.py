@@ -14,6 +14,9 @@ class SeccompProfileTests(unittest.TestCase):
         self.assertNotIn("clone", blanket)
         self.assertNotIn("clone3", blanket)
         self.assertIn("arch_prctl", blanket)
+        # Python 启动脚本解释器会调用 ioctl；缺失时会以 EPERM 报
+        # "can't open file ... Operation not permitted"。
+        self.assertIn("ioctl", blanket)
         self.assertEqual(data["defaultErrnoRet"], 1)
 
     def test_security_opt_carries_json_not_a_filesystem_path(self):

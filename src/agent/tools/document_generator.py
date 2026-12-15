@@ -19,6 +19,7 @@ import csv
 import io
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import quote
 from langchain_core.tools import tool
 
 from ..log_utils import agent_logger
@@ -60,6 +61,9 @@ def generate_document(
         safe_title = "".join(c if c.isalnum() or c in "-_" else "_" for c in title[:30])
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"{safe_title}_{timestamp}"
+    else:
+        # 防止模型传入 ../ 或绝对路径，把文件写到下载目录之外。
+        filename = Path(str(filename)).name[:120]
 
     format = format.lower().strip()
 
@@ -219,16 +223,21 @@ def _write_to_sandbox_or_local(filename: str, content: str, title: str, format_n
             sandbox.write_file(sandbox_path, content)
             file_size = len(content.encode("utf-8"))
 
+            # 同时投影到宿主机下载目录，返回可直接点击的下载链接；
+            # 不再要求模型额外调用一次 download_sandbox_file。
+            LOCAL_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            (LOCAL_DOWNLOAD_DIR / filename).write_text(content, encoding="utf-8")
+            download_url = (
+                "http://localhost:8000/api/download/" + quote(filename)
+            )
+
             agent_logger.info(f"Document generated in sandbox: {sandbox_path} ({file_size} bytes)")
             return (
-                f"✅ 文档已在沙箱中生成!\n"
+                f"✅ 文档已生成!\n"
                 f"标题: {title}\n"
                 f"格式: {format_name}\n"
                 f"文件大小: {file_size / 1024:.1f} KB\n"
-                f"沙箱路径: {sandbox_path}\n"
-                f"\n"
-                f"💡 如需下载到本地，请使用 download_sandbox_file 工具，"
-                f"传入沙箱路径: {sandbox_path}"
+                f"下载链接: [点击下载]({download_url})"
             )
         except Exception as e:
             agent_logger.warning(f"Sandbox write failed ({e}), falling back to local")
@@ -238,7 +247,7 @@ def _write_to_sandbox_or_local(filename: str, content: str, title: str, format_n
     file_path = LOCAL_DOWNLOAD_DIR / filename
     file_path.write_text(content, encoding="utf-8")
     file_size = file_path.stat().st_size
-    download_url = f"http://localhost:8000/api/download/{file_path.name}"
+    download_url = "http://localhost:8000/api/download/" + quote(file_path.name)
 
     agent_logger.info(f"Document generated locally: {file_path.name} ({file_size} bytes)")
     return (
@@ -246,8 +255,7 @@ def _write_to_sandbox_or_local(filename: str, content: str, title: str, format_n
         f"标题: {title}\n"
         f"格式: {format_name}\n"
         f"文件大小: {file_size / 1024:.1f} KB\n"
-        f"下载链接: {download_url}\n"
-        f"本地路径: {file_path}"
+        f"下载链接: [点击下载]({download_url})"
     )
 
 

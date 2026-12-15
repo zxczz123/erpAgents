@@ -1,6 +1,8 @@
 import { Conversation, ChatRequest, ResumeRequest } from "./types";
 
-const BASE_URL = "http://localhost:8000/api";
+// 走 Next.js 同源 rewrite（next.config.ts 代理到 INTERNAL_API_ORIGIN），
+// 避免浏览器直连 localhost:8000 时的跨域 / IPv6 解析问题。
+const BASE_URL = "/api";
 
 // ===== 对话 API =====
 export async function streamChat(

@@ -9,7 +9,7 @@ import { useSSE } from "./useSSE";
 const USER_ID = "user-001";
 const USERNAME = "采购管理员";
 
-export type HarnessPhase = "idle" | "thinking" | "planning" | "executing" | "reviewing" | "done";
+export type HarnessPhase = "idle" | "thinking" | "planning" | "executing" | "reviewing" | "done" | "error";
 
 export function useChat() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -29,6 +29,7 @@ export function useChat() {
   const toolCallsRef = useRef<ToolCallInfo[]>([]);
   const currentToolIdRef = useRef<string>("");
   const pendingQueueRef = useRef<string[]>([]);
+  const failedRef = useRef(false);
   const doSendRef = useRef<(content: string) => void>(() => {});
 
   const resetAssistantState = useCallback(() => {
@@ -163,15 +164,28 @@ export function useChat() {
           break;
         }
 
+        case "error": {
+          failedRef.current = true;
+          setError(event.message || "运行失败");
+          setThinking(false);
+          setStreaming(false);
+          setPhase("error");
+          setPhaseLabel("❌ 运行失败");
+          break;
+        }
+
         case "done": {
           setStreaming(false);
-          setPhase("done");
-          setPhaseLabel("✅ 完成");
-          setTodoItems((prev) =>
-            prev.map((item) =>
-              item.status !== "cancelled" ? { ...item, status: "complete" as const } : item
-            )
-          );
+          // 后端异常时会先发 error 再发 done；不能让 done 把失败状态覆盖成“完成”。
+          if (!failedRef.current) {
+            setPhase("done");
+            setPhaseLabel("✅ 完成");
+            setTodoItems((prev) =>
+              prev.map((item) =>
+                item.status !== "cancelled" ? { ...item, status: "complete" as const } : item
+              )
+            );
+          }
           if (event.interrupted) {
             setInterrupted(true);
           }
@@ -193,8 +207,12 @@ export function useChat() {
   const { start, abort } = useSSE({
     onEvent: handleEvent,
     onError: (err) => {
+      failedRef.current = true;
       setError(err.message);
       setStreaming(false);
+      setThinking(false);
+      setPhase("error");
+      setPhaseLabel("❌ 运行失败");
     },
     onComplete: () => {
       setStreaming(false);
@@ -204,6 +222,7 @@ export function useChat() {
   // 实际的发送逻辑（非排队）
   const doSend = useCallback(
     (content: string) => {
+      failedRef.current = false;
       setError(null);
       setInterrupted(false);
       setInterruptData(null);
@@ -259,6 +278,8 @@ export function useChat() {
 
   const resumeWith = useCallback(
     (resumeData: Record<string, unknown>) => {
+      failedRef.current = false;
+      setError(null);
       setInterrupted(false);
       setInterruptData(null);
       setStreaming(true);
@@ -277,6 +298,7 @@ export function useChat() {
 
   const newChat = useCallback(() => {
     abort();
+    failedRef.current = false;
     setMessages([]);
     setStreaming(false);
     setInterrupted(false);
@@ -291,6 +313,7 @@ export function useChat() {
   const loadThread = useCallback(
     (id: string, msgs: ChatMessage[]) => {
       abort();
+      failedRef.current = false;
       setThreadId(id);
       setMessages(msgs);
       setStreaming(false);

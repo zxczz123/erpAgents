@@ -26,7 +26,7 @@
 - **审批审计与幂等**：每次审批生成 `approval_id`，审批记录先写入 MongoDB，成功后才执行 ERP 写入；同一 `approval_id` 再次 resume 只返回首次结果，不会重复下单。MongoDB 不可用时直接拒绝写操作（fail-closed）。
 - **resume 与 MCP 双层校验**：`/resume` 必须携带当前中断的 `approval_id`，旧审批卡片批不了新审批；编辑时不能换工具或改白名单外字段，订单金额偏差需 ≤ 0.01、数量须为 ≥1 的整数。MCP 写工具调用 ERP 前再次检查已批准记录，否则返回 `written=false`。
 - **DeepSeek 审查兼容修复**：框架默认以 `json_schema` 请求 Grader，DeepSeek 返回 400 `This response_format type is unavailable now`，导致审查失败、对话提前结束、走不到写工具审批。现改用 `json_object` 并在本地解析（`src/agent/middlewares/json_grader.py`）；审查器出错时只记日志并跳过审查，不影响主流程与审批。
-- **一键启动与沙箱默认值**：`docker compose up` 拉起 MongoDB、模拟 ERP、MCP、后端与前端。默认 `SANDBOX_BACKEND=state`，不挂载 `docker.sock`，Docker 不可用时也不回退到宿主机执行；真 Docker 沙箱见 `docker-compose.docker-sandbox.yml`。新增后端与 MCP 的 `/health` 健康检查。
+- **一键启动与沙箱默认值**：`docker compose up` 拉起 MySQL、Spring Boot ERP、MongoDB、MCP、后端与前端。默认 `SANDBOX_BACKEND=state`，不挂载 `docker.sock`，Docker 不可用时也不回退到宿主机执行；真 Docker 沙箱见 `docker-compose.docker-sandbox.yml`。新增后端与 MCP 的 `/health` 健康检查。
 - **稳定性**：沙箱 seccomp 对 `clone3` 返回 `ENOSYS`，让 glibc 回退到受过滤的 `clone`；GET 重试设总时长上限（默认 12 秒，原最坏约 90 秒），超时返回结构化错误。
 - **工程化**：新增 GitHub Actions CI（单测、前端类型检查/ESLint/构建、MCP 进程恢复与 R1 审批的 MongoDB 集成测试）、`requirements.lock`，以及 MIT 许可证。
 - **验证**：在 WSL + Docker 本地环境中，`docker compose` 全部服务健康，下单冒烟测试通过（拒绝不写单、批准后创建一笔订单）；接入模拟 ERP 实测审批流程：批准前停在审批且 ERP 无写入，批准后只写入一笔，拒绝不写入。合并前相关回归 50 项通过，CI 全绿。
@@ -163,12 +163,13 @@ TYPESAFE_MODEL=jev-1.13.0
 ┌────────────────────────────▼────────────────────────────────────┐
 │              Agent Core (DeepAgent)                               │
 │  ┌──────────┐ ┌───────────────┐ ┌─────────────┐ ┌────────────┐ │
-│  │ LLM      │ │ Composite     │ │ 中间件栈     │ │ 2 子Agent  │ │
+│  │ LLM      │ │ Composite     │ │ 中间件栈     │ │ 3 子Agent  │ │
 │  │ DeepSeek │ │ Backend       │ │ (自定义 +    │ │ analyst    │ │
 │  │          │ │ (Docker+Store)│ │ 框架内置)    │ │ order      │ │
+│  │          │ │               │ │             │ │ general    │ │
 │  └──────────┘ └───────────────┘ └─────────────┘ └────────────┘ │
 │  ┌─────────────────────────────────────────────────────────────┐│
-│  │ Tools: 23 MCP + 12 Custom = 35 个显式工具（默认）             ││
+│  │ Tools: 23 MCP + 12 Custom + 3 skill readers = 38 个显式工具  ││
 │  │ chart(26种) + web_search + web_fetch + install_skill         ││
 │  │ + hitl_tools + download_sandbox_file + document_generator    ││
 │  └─────────────────────────────────────────────────────────────┘│
@@ -249,29 +250,34 @@ python -m unittest src.test.test_hybrid_review -v
 ### 5. 子Agent 委派
 - **procurement-analyst**：采购分析师（数据分析 + 图表生成）
 - **procurement-order**：订单专家（订单 CRUD + 审批流程）
+- **general-purpose**：通用子 Agent，继承主 Agent 全部工具，并显式挂载同一份写审批与幂等保护
 
 ### 6. 项目显式注册的中间件栈
+主栈共 **16 个中间件实例**：12 个自研中间件 + 2 个评审扩展（SafeRubric / ReviewExecutionGate）+ 2 个框架调用限制。
+
 | # | 中间件 | 职责 |
 |---|--------|------|
+| 0 | WriteApprovalMiddleware | 写调用校验、approval_id 注入与审批审计（最外层） |
 | 1 | SandboxHealthMiddleware | 沙箱健康检查 + 自动重连 |
-| 2 | HarnessPhaseMiddleware | 阶段状态机 + 规则与模型混合路由 |
+| 2 | HarnessPhaseMiddleware | 四阶段状态机（含流转校验）+ 规则与模型混合路由 |
 | 3 | ContextInjectionMiddleware | 用户上下文注入（工厂模式隔离） |
 | 3.5 | WarmMemoryMiddleware | 每次模型调用动态读取当前用户记忆，摘要上限 4000 字符 |
+| 3.6 | ProgressiveSkillsMiddleware | Skills「目录 → 正文 → 资源」渐进披露 |
 | 4 | SkillsSyncMiddleware | 技能文件夹级增量同步 |
 | 5 | UserSkillsRestoreMiddleware | 用户自定义技能恢复 |
 | 6 | ToolsSummarizationMiddleware | 工具调用摘要监控 |
 | 7 | MemoryUpdateMiddleware | 用户偏好自动提取与合并（WARM 层） |
 | 8 | MemoryConsolidationMiddleware | 情节归档 + 遗忘扫描（COLD 层） |
-| 9 | SandboxCircuitBreakerMiddleware | 沙箱熔断器（三态模型） |
+| 9 | SandboxCircuitBreakerMiddleware | 沙箱熔断器（三态模型，同步/异步链路都生效） |
 | 10 | SafeRubricMiddleware | 基于框架 RubricMiddleware 审查；写操作后禁止自动重放 |
 | 10.5 | ReviewExecutionGate | 根据本轮工具记录升级评审，after_agent 逆序下先于 Grader 执行 |
 | 11 | ModelCallLimitMiddleware | 模型调用次数限制 |
 | 12 | ToolCallLimitMiddleware | 工具调用次数限制 |
 
-### 7. 默认 35 个显式注册工具
+### 7. 默认 38 个显式注册工具
 - **23 个 MCP 工具**：供应商(5) + 零部件(5) + 订单(7) + 库存(6)
-- **10 个自定义工具**：chart_generator, web_search, web_fetch, install_skill, list_user_skills, request_order_info, download_sandbox_file, list_sandbox_files, generate_document, generate_table_report
-- **2 个记忆工具**：read_memory、remember；`MEMORY_TOOLS_ENABLED=false` 时不注册。
+- **12 个自定义工具**：chart_generator, web_search, web_fetch, install_skill, list_user_skills, request_order_info, download_sandbox_file, list_sandbox_files, generate_document, generate_table_report，以及 read_memory、remember（`MEMORY_TOOLS_ENABLED=false` 时不注册）
+- **3 个技能读取工具**：list_skills、read_skill、read_skill_resource
 
 以上不包含 DeepAgents 自动提供的文件、执行、规划和委派工具，实际可用工具还取决于 MCP 连接与框架配置。
 
@@ -352,6 +358,11 @@ ERP-AGENT/
 │   │   └── lib/                       # API / SSE解析 / 类型定义
 │   └── package.json
 │
+├── erp-server/                        # Spring Boot ERP（MySQL，端口 8081）
+│   ├── src/main/java/com/motoparts/erp # entity/repository/service/controller
+│   ├── src/main/resources/application.yml
+│   └── src/test/                      # H2 集成测试
+│
 ├── src/                               # Python 后端
 │   ├── agent/                         # Agent 核心
 │   │   ├── main_agent.py              # 主入口：create_main_agent() 7步组装
@@ -397,6 +408,8 @@ ERP-AGENT/
 
 ## 快速启动
 
+> 没有 Docker/WSL 的 Windows 本机方案（本地 MongoDB + 原生进程）见 [SETUP_WINDOWS.md](SETUP_WINDOWS.md)。
+
 ### 一键部署
 
 ```bash
@@ -406,9 +419,10 @@ docker compose up -d --build
 python scripts/smoke_procurement.py
 ```
 
-compose 会拉起 MongoDB、复用 `evals/business/fixture.py` 数据的 mock-erp、MCP Server、后端和前端。浏览器打开 http://localhost:3000 ，后端健康检查是 http://localhost:8000/health ，其中 `components.mcp`、`components.mongo`、`components.sandbox` 各自有状态。默认 `SANDBOX_BACKEND=state`，`docker-compose.yml` 不挂载 `docker.sock`，代码执行不会落到宿主机。MCP 恢复进程测试不在默认单测里。CI 的 `integration` job 会在后端保持运行时停掉再拉起 MCP，并确认 90 秒内新请求接回 23 个工具。本地需要已启动的 MongoDB：
+compose 会拉起 MySQL、Spring Boot ERP（`erp-server/`，首次启动自动建表并写入演示数据）、MongoDB、MCP Server、后端和前端。浏览器打开 http://localhost:3000 ，后端健康检查是 http://localhost:8000/health ，其中 `components.mcp`、`components.mongo`、`components.sandbox` 各自有状态；ERP 健康检查是 http://localhost:8081/health 。MySQL 连接信息：`root` / `123123`，数据库 `motoparts_erp`。默认 `SANDBOX_BACKEND=state`，`docker-compose.yml` 不挂载 `docker.sock`，代码执行不会落到宿主机。MCP 恢复进程测试不在默认单测里。CI 的 `integration` job 会在后端保持运行时停掉再拉起 MCP，并确认 90 秒内新请求接回 23 个工具。本地跑恢复测试还需要已启动的 MongoDB、MySQL 和打包好的 `erp-server/target/erp-server.jar`：
 
 ```bash
+mvn -f erp-server/pom.xml package -DskipTests
 python tests/integration/test_mcp_process_recovery.py
 ```
 
@@ -426,7 +440,7 @@ ERP 的 GET 最多再试 2 次，并且有总时间预算。默认单次尝试 5
 docker compose -f docker-compose.yml -f docker-compose.docker-sandbox.yml up -d --build
 ```
 
-覆盖文件把宿主机的 `/var/run/docker.sock` 挂进 backend，并设置 `SANDBOX_BACKEND=docker`。`SANDBOX_ALLOW_LOCAL_FALLBACK` 仍是 false。seccomp 若仍失败，`/health` 的 `sandbox.seccomp` 会是 `degraded`。
+覆盖文件把宿主机的 `/var/run/docker.sock` 挂进 backend，并设置 `SANDBOX_BACKEND=docker`。`SANDBOX_ALLOW_LOCAL_FALLBACK` 仍是 false。seccomp 若仍失败，默认 fail-closed：不创建无隔离的基础容器，而是拒绝 Docker 执行（`/health` 的 `sandbox.status=error`）。仅本地调试可显式设置 `SANDBOX_ALLOW_BASIC_FALLBACK=1` 退回基础容器，此时 `/health` 的 `sandbox.seccomp` 为 `degraded`。
 
 挂载 `docker.sock` 的风险：容器里的后端进程可以操作宿主机 Docker，包括创建特权容器、挂载宿主机目录和停止其他容器，效果接近宿主机 root。模型被诱导或后端被攻破时，沙箱边界不再成立。不要在共享机器、CI 或生产环境打开这个覆盖文件。
 
@@ -446,6 +460,8 @@ python scripts/run_tests.py
 - Python 3.12+（`requirements.lock` 不能在 3.11 上安装；沙箱里跑用户代码的镜像仍是 `python:3.11-slim`）
 - Node.js 18+
 - MongoDB 6.0+
+- MySQL 8.0+（默认 `root` / `123123`，库名 `motoparts_erp`）
+- Java 21+ 与 Maven 3.9+（构建 `erp-server/`）
 - Docker Desktop（已启动）
 - DeepSeek API Key（对话、grader、联网搜索共用）
 
@@ -485,8 +501,8 @@ MONGODB_URI=mongodb://localhost:27017
 # 写工具清单自检默认拒绝启动。设为 0 则只告警。
 # WRITE_TOOL_AUDIT_STRICT=1
 
-# Java ERP 后端地址
-# 若没有自己的 ERP 服务，可先保留占位地址，联网搜索和基础对话仍可启动
+# ERP 后端地址（真实 Spring Boot 服务，代码在 erp-server/）
+# 默认连接本机 MySQL：root / 123123，数据库 motoparts_erp
 ERP_BASE_URL=http://localhost:8081
 
 # MCP Server 地址（本地）
@@ -506,7 +522,18 @@ mongod --dbpath /path/to/data
 docker run -d --name mongodb -p 27017:27017 mongo:6.0
 ```
 
-### 4. 启动 Docker 沙箱容器
+### 4. 启动 MySQL 与 ERP 后端（端口 8081）
+
+```bash
+# 确保 MySQL 8 已启动；默认连接 root/123123，库名 motoparts_erp
+# 首次启动会自动建表并写入演示数据（可用 ERP_SEED_ENABLED=0 关闭）
+mvn -f erp-server/pom.xml package -DskipTests
+java -jar erp-server/target/erp-server.jar
+```
+
+看到 `Started ErpServerApplication` 后，访问 http://localhost:8081/health 应返回 `{"status":"ok"}`。数据库连接可用 `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD` 覆盖。
+
+### 5. 启动 Docker 沙箱容器
 
 ```bash
 docker run -d \
@@ -516,7 +543,9 @@ docker run -d \
   sleep infinity
 ```
 
-### 5. 启动 MCP Server（端口 9000）
+> 本机没有 Docker 时无需执行此步：在 `.env` 中设置 `SANDBOX_BACKEND=state`，后端会使用进程内沙箱（不提供容器级隔离，仅建议本地开发使用）。
+
+### 6. 启动 MCP Server（端口 9000）
 
 ```bash
 python -m src.mcp_server.server_main
@@ -528,7 +557,7 @@ python -m src.mcp_server.server_main
 Uvicorn running on http://0.0.0.0:9000
 ```
 
-### 6. 启动后端 API（端口 8000）
+### 7. 启动后端 API（端口 8000）
 
 ```bash
 python -m src.api_view.web_main
@@ -541,14 +570,14 @@ Starting ERP Agent Web Server...
 Uvicorn running on http://0.0.0.0:8000
 ```
 
-### 7. 启动前端（端口 3000）
+### 8. 启动前端（端口 3000）
 
 ```bash
 cd frontend
 npm run dev
 ```
 
-### 8. 访问应用
+### 9. 访问应用
 
 浏览器打开 http://localhost:3000 即可使用。
 
