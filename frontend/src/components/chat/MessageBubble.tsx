@@ -76,18 +76,19 @@ export default function MessageBubble({
         {/* 消息内容 */}
         {isUser ? (
           <p className="text-sm whitespace-pre-wrap">{message.content}</p>
-        ) : isStreaming && !message.content ? (
-          <StreamingText text="" />
-        ) : isStreaming ? (
-          <div className="text-sm markdown-body">
-            <StreamingText text={message.content} />
-          </div>
-        ) : (
+        ) : message.content ? (
           <div className="text-sm markdown-body">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>
               {normalizeMarkdown(message.content)}
             </ReactMarkdown>
+            {isStreaming && (
+              <span className="inline-block w-[2px] h-4 bg-blue-500 ml-0.5 align-middle animate-pulse" />
+            )}
           </div>
+        ) : isStreaming ? (
+          <StreamingText text="" />
+        ) : (
+          <span className="text-sm text-gray-400">（无内容）</span>
         )}
 
         {/* 来源标识 */}
