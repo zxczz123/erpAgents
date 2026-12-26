@@ -11,6 +11,14 @@ const USERNAME = "采购管理员";
 
 export type HarnessPhase = "idle" | "thinking" | "planning" | "executing" | "reviewing" | "done" | "error";
 
+function rememberActiveThread(threadId: string) {
+  try {
+    window.localStorage.setItem("erp_active_thread_id", threadId);
+  } catch {
+    // localStorage 不可用时忽略
+  }
+}
+
 export function useChat() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
@@ -241,6 +249,11 @@ export function useChat() {
       };
       setMessages((prev) => [...prev, userMsg]);
       setStreaming(true);
+      // 立即显示思考状态，不等后端完成 Agent/沙箱初始化后再发首个 SSE 事件。
+      setThinking(true);
+      setPhase("thinking");
+      setPhaseLabel("💭 深度思考中");
+      rememberActiveThread(threadId);
 
       start((onChunk, signal) =>
         streamChat(
@@ -284,6 +297,7 @@ export function useChat() {
       setInterruptData(null);
       setStreaming(true);
       resetAssistantState();
+      rememberActiveThread(threadId);
 
       start((onChunk, signal) =>
         resumeChat(
@@ -304,7 +318,9 @@ export function useChat() {
     setInterrupted(false);
     setInterruptData(null);
     setError(null);
-    setThreadId(uuidv4());
+    const nextThreadId = uuidv4();
+    setThreadId(nextThreadId);
+    rememberActiveThread(nextThreadId);
     setPendingQueue([]);
     pendingQueueRef.current = [];
     resetAssistantState();
@@ -315,6 +331,7 @@ export function useChat() {
       abort();
       failedRef.current = false;
       setThreadId(id);
+      rememberActiveThread(id);
       setMessages(msgs);
       setStreaming(false);
       setInterrupted(false);

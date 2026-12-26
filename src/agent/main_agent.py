@@ -12,6 +12,7 @@ from deepagents import create_deep_agent, RubricMiddleware
 from deepagents.backends import CompositeBackend, StoreBackend
 from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
+    TodoListMiddleware,
     ToolCallLimitMiddleware,
 )
 
@@ -399,6 +400,9 @@ def create_main_agent(
     middlewares = [
         # 放在最外层：先改写不合法的订单调用并注入 approval_id，再进入 HITL。
         WriteApprovalMiddleware(),
+        # 提供 write_todos 工具与 todos 状态；HarnessPhaseMiddleware 会把
+        # todos 同步为 plan，前端据此显示可追踪的规划步骤。
+        TodoListMiddleware(),
         # --- 自定义中间件（执行顺序 1→7）---
         SandboxHealthMiddleware(
             sandbox_manager=sandbox_manager_instance,

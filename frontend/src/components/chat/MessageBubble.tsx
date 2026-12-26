@@ -1,10 +1,38 @@
 "use client";
 
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { Bot, User } from "lucide-react";
 import { ChatMessage } from "@/lib/types";
 import ToolCallDisplay from "./ToolCallDisplay";
 import StreamingText from "./StreamingText";
+
+// Some model outputs omit the space after "#" headings or append a list/table
+// directly to the heading line. Normalize those harmless formatting slips so
+// the completed answer is rendered as Markdown instead of raw syntax.
+function normalizeMarkdown(text: string): string {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const output: string[] = [];
+  for (let line of lines) {
+    line = line.replace(/^(\s{0,3}#{1,6})(?=\S)/, "$1 ");
+    const headingWithList = line.match(
+      /^(\s{0,3}#{1,6}\s+.*?)(\d+\.\s+\*\*.*)$/
+    );
+    if (headingWithList) {
+      output.push(headingWithList[1].trimEnd(), headingWithList[2]);
+      continue;
+    }
+    const headingWithTable = line.match(
+      /^(\s{0,3}#{1,6}\s+[^|]+?)(\|.*\|.*)$/
+    );
+    if (headingWithTable && (line.match(/\|/g)?.length || 0) >= 2) {
+      output.push(headingWithTable[1].trimEnd(), "", headingWithTable[2]);
+      continue;
+    }
+    output.push(line);
+  }
+  return output.join("\n");
+}
 
 interface Props {
   message: ChatMessage;
@@ -56,7 +84,9 @@ export default function MessageBubble({
           </div>
         ) : (
           <div className="text-sm markdown-body">
-            <ReactMarkdown>{message.content}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+              {normalizeMarkdown(message.content)}
+            </ReactMarkdown>
           </div>
         )}
 

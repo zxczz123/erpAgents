@@ -137,7 +137,7 @@ MAX_MODEL_CALLS = get_env_int("MAX_MODEL_CALLS", 50)
 MAX_TOOL_CALLS = get_env_int("MAX_TOOL_CALLS", 30)
 # 本项目中间件栈较深（每个 hook 都是图节点），LangGraph 默认 25 步会在
 # 正常的一轮对话里触发 GraphRecursionError，表现为“模型没回、状态却完成”。
-AGENT_RECURSION_LIMIT = get_env_int("AGENT_RECURSION_LIMIT", 80)
+AGENT_RECURSION_LIMIT = get_env_int("AGENT_RECURSION_LIMIT", 160)
 SUMMARIZATION_THRESHOLD = 0.85  # 85% 上下文窗口时触发摘要
 
 # ============ 中断配置 ============
